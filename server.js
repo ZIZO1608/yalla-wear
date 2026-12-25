@@ -1511,16 +1511,69 @@ function saveClientFromSale(clientId, name, phone, instagram, user, now) {
   return c.id;
 }
 
+// The 20 clients who spent the most are VIPs. rank = place by money spent among clients who bought something.
+const VIP_COUNT = 20;
+function spendRanks() {
+  const rows = db.prepare(`SELECT c.id, COALESCE(SUM(s.total), 0) spent FROM clients c JOIN sales s ON s.client_id = c.id AND s.cancelled_at IS NULL
+    WHERE c.archived = 0 GROUP BY c.id HAVING spent > 0 ORDER BY spent DESC, c.id`).all();
+  return { rank: new Map(rows.map((r, i) => [r.id, i + 1])), buyers: rows.length };
+}
+const withRank = (c, R) => { const rank = R.rank.get(c.id) || null; return { ...c, rank, vip: !!rank && rank <= VIP_COUNT }; };
+const phoneKey = (p) => String(p || '').replace(/\D/g, '').slice(-9);
+
 app.get('/api/clients', auth, (req, res) => {
+  const R = spendRanks();
   res.json({ clients: db.prepare(`${CLIENT_STATS} WHERE c.archived = 0 GROUP BY c.id
-    ORDER BY COALESCE(MAX(s.created_at), c.updated_at) DESC LIMIT 2000`).all() });
+    ORDER BY COALESCE(MAX(s.created_at), c.updated_at) DESC LIMIT 2000`).all().map((c) => withRank(c, R)), buyers: R.buyers, vip_count: VIP_COUNT });
 });
 
+// What a client buys: usual size per product, favourite colors, how often they come back, and their catalog activity.
+function clientProfile(c) {
+  const items = db.prepare(`SELECT i.product_id, i.product_name product, i.color_name color, i.color_hex hex, i.size_name size, i.qty, i.print_type
+    FROM sale_items i JOIN sales s ON s.id = i.sale_id WHERE s.client_id = ? AND s.cancelled_at IS NULL`).all(c.id);
+  const byProduct = new Map(), colors = new Map();
+  let pieces = 0, printed = 0;
+  for (const it of items) {
+    pieces += it.qty;
+    if (it.print_type !== 'none') printed += it.qty;
+    if (!byProduct.has(it.product_id)) byProduct.set(it.product_id, { product_id: it.product_id, product: it.product, n: 0, sizes: new Map() });
+    const p = byProduct.get(it.product_id);
+    p.n += it.qty;
+    p.sizes.set(it.size, (p.sizes.get(it.size) || 0) + it.qty);
+    const ck = `${it.color}|${it.hex}`;
+    colors.set(ck, (colors.get(ck) || 0) + it.qty);
+  }
+  const sizes = [...byProduct.values()].sort((a, b) => b.n - a.n).map((p) => {
+    const [size, n] = [...p.sizes.entries()].sort((a, b) => b[1] - a[1])[0];
+    return { product_id: p.product_id, product: p.product, size, n, of: p.n };
+  });
+  const favColors = [...colors.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k, n]) => { const [color, hex] = k.split('|'); return { color, hex, n }; });
+  const dates = db.prepare('SELECT created_at FROM sales WHERE client_id = ? AND cancelled_at IS NULL ORDER BY created_at').all(c.id).map((r) => new Date(r.created_at).getTime());
+  const day = 86400000;
+  const everyDays = dates.length >= 2 ? Math.round((dates[dates.length - 1] - dates[0]) / day / (dates.length - 1)) : null;
+  // catalog: orders and "tell me when it's back" sent from the same number
+  const key = phoneKey(c.phone);
+  let catalog = { orders: 0, open: 0, waiting: [] };
+  if (key.length >= 7) {
+    const so = db.prepare('SELECT phone, status FROM shop_orders').all().filter((o) => phoneKey(o.phone) === key);
+    const back = db.prepare(`SELECT r.phone, p.name product, c.name color, s.name size FROM back_requests r JOIN products p ON p.id = r.product_id
+      JOIN colors c ON c.id = r.color_id JOIN sizes s ON s.id = r.size_id WHERE r.status = 'waiting'`).all().filter((r) => phoneKey(r.phone) === key);
+    catalog = { orders: so.length, open: so.filter((o) => o.status === 'new').length, waiting: back.map(({ phone, ...r }) => r) };
+  }
+  return {
+    pieces, printed, sizes, colors: favColors, every_days: everyDays,
+    first_order_at: dates.length ? new Date(dates[0]).toISOString() : null,
+    avg_order: c.orders ? Math.round(c.spent / c.orders) : 0, catalog,
+  };
+}
+
 app.get('/api/clients/:id', auth, (req, res) => {
-  const client = clientById(int(req.params.id));
-  if (!client) return res.status(404).json({ error: 'Client not found' });
+  const found = clientById(int(req.params.id));
+  if (!found) return res.status(404).json({ error: 'Client not found' });
+  const R = spendRanks();
+  const client = withRank(found, R);
   const ids = db.prepare('SELECT id FROM sales WHERE client_id = ? ORDER BY id DESC LIMIT 200').all(client.id);
-  res.json({ client, sales: ids.map((r) => saleWithItems(r.id)) });
+  res.json({ client, profile: clientProfile(client), buyers: R.buyers, vip_count: VIP_COUNT, sales: ids.map((r) => saleWithItems(r.id)) });
 });
 
 app.post('/api/clients', auth, (req, res, next) => {
@@ -1576,10 +1629,11 @@ app.post('/api/clients/:id/archive', auth, (req, res, next) => {
 });
 
 app.get('/api/export/clients.csv', auth, (req, res) => {
-  const rows = db.prepare(`${CLIENT_STATS} WHERE c.archived = 0 GROUP BY c.id ORDER BY c.name`).all();
+  const R = spendRanks();
+  const rows = db.prepare(`${CLIENT_STATS} WHERE c.archived = 0 GROUP BY c.id ORDER BY c.name`).all().map((c) => withRank(c, R));
   const esc = (v) => { const t = v == null ? '' : String(v); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
-  const head = ['name', 'phone', 'instagram', 'orders', 'spent', 'not_paid', 'last_order', 'note', 'added'];
-  const body = rows.map((r) => [r.name, r.phone, r.instagram ? '@' + r.instagram : '', r.orders, r.spent, r.unpaid_amount,
+  const head = ['name', 'phone', 'instagram', 'vip', 'rank', 'orders', 'spent', 'not_paid', 'last_order', 'note', 'added'];
+  const body = rows.map((r) => [r.name, r.phone, r.instagram ? '@' + r.instagram : '', r.vip ? 'yes' : '', r.rank || '', r.orders, r.spent, r.unpaid_amount,
     r.last_order_at || '', r.note, r.created_at].map(esc).join(','));
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="yalla-clients.csv"');

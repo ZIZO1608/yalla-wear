@@ -1932,6 +1932,19 @@
   }
 
   // ---------- CLIENTS ----------
+  const QUIET_DAYS = 60; // no order for this long = quiet
+  const lastLabel = (iso) => { const d = daysAgo(iso); return d === 0 ? 'today' : d === 1 ? 'yesterday' : d < 60 ? `${d} days ago` : d < 365 ? `${Math.round(d / 30)} months ago` : 'over a year ago'; };
+  const everyLabel = (d) => (d <= 1 ? 'every day or two' : d < 14 ? `every ~${d} days` : d < 60 ? `every ~${Math.round(d / 7)} weeks` : `every ~${Math.round(d / 30)} months`);
+  function clientTags(c) {
+    const t = [];
+    const d = c.last_order_at ? daysAgo(c.last_order_at) : null;
+    if (c.vip) t.push(['vip', `👑 VIP · #${c.rank}`]);
+    if (c.orders >= 3) t.push(['regular', 'Regular']);
+    else if (c.orders === 1 && d != null && d <= 30) t.push(['new', 'New client']);
+    if (d != null && d >= QUIET_DAYS) t.push(['quiet', `Quiet · ${lastLabel(c.last_order_at).replace(' ago', '')}`]);
+    if (c.unpaid_count) t.push(['owes', `Owes ${fmt(c.unpaid_amount)}`]);
+    return t;
+  }
   async function loadClients() {
     const r = await api('/api/clients');
     S.clients = r.clients;
@@ -1956,7 +1969,7 @@
       <div class="toolbar">
         <input class="input" id="cl-q" placeholder="Search name, number, @instagram…" value="${esc(S.clientsQ)}" autocomplete="off" />
         <div class="filter-seg chips">
-          ${[['all', 'All'], ['unpaid', 'Owes money'], ['top', 'Top buyers']].map(([k, l]) => `<button class="chip ${S.clientsFilter === k ? 'on' : ''}" data-cf="${k}">${l}</button>`).join('')}
+          ${[['all', 'All'], ['vip', '👑 VIP'], ['unpaid', 'Owes money'], ['quiet', 'Quiet']].map(([k, l]) => `<button class="chip ${S.clientsFilter === k ? 'on' : ''}" data-cf="${k}">${l}</button>`).join('')}
         </div>
       </div>
       <div class="client-list" id="client-list">${S.clients ? '' : '<div class="skel"></div>'.repeat(4)}</div>`;
@@ -1981,14 +1994,19 @@
     const count = $('#cl-count'); if (count) count.textContent = S.clients.length;
     let list = matchClients(S.clients, S.clientsQ);
     if (S.clientsFilter === 'unpaid') list = list.filter((c) => c.unpaid_count > 0);
-    if (S.clientsFilter === 'top') list = [...list].filter((c) => c.spent > 0).sort((a, b) => b.spent - a.spent);
+    if (S.clientsFilter === 'vip') list = list.filter((c) => c.vip).sort((a, b) => a.rank - b.rank);
+    if (S.clientsFilter === 'quiet') list = list.filter((c) => c.last_order_at && daysAgo(c.last_order_at) >= QUIET_DAYS).sort((a, b) => b.spent - a.spent);
+    const emptyText = { vip: ['No VIPs yet', 'Your 20 best clients by money spent show here.'], quiet: ['Nobody is quiet', `Clients who haven't ordered in ${QUIET_DAYS}+ days show here.`],
+      unpaid: ['Nobody owes money', 'Every sale is paid.'] }[S.clientsFilter];
     if (!list.length) {
-      el.innerHTML = `<div class="empty"><div class="em-ic">${icon.users}</div><b>${S.clients.length ? 'No clients match' : 'No clients yet'}</b>${S.clients.length ? 'Try another name or number.' : 'Every sale saves its client here. You can also tap <span style="color:var(--mint)">Add client</span>.'}</div>`;
+      el.innerHTML = `<div class="empty"><div class="em-ic">${icon.users}</div><b>${!S.clients.length ? 'No clients yet' : S.clientsQ ? 'No clients match' : emptyText ? emptyText[0] : 'No clients match'}</b>${!S.clients.length ? 'Every sale saves its client here. You can also tap <span style="color:var(--mint)">Add client</span>.' : S.clientsQ || !emptyText ? 'Try another name or number.' : emptyText[1]}</div>`;
       return;
     }
-    el.innerHTML = list.map((c, i) => `<button class="client" data-cid="${c.id}">
-      ${S.clientsFilter === 'top' && i < 3 ? `<span class="rank r${i + 1}">${i + 1}</span>` : ''}${avatar(c.name)}
-      <div class="main"><div class="nm" dir="auto">${esc(c.name)}</div><div class="ct">${contactLine(c)}</div></div>
+    el.innerHTML = (S.clientsFilter === 'vip' ? '<p class="cl-filter-note">Your 20 best clients by money spent. Treat them well 🖤</p>' : S.clientsFilter === 'quiet' ? `<p class="cl-filter-note">No order in ${QUIET_DAYS}+ days — biggest spenders first. A message with a new drop can bring them back.</p>` : '')
+      + list.map((c) => `<button class="client ${c.vip ? 'is-vip' : ''}" data-cid="${c.id}">
+      ${S.clientsFilter === 'vip' ? `<span class="rank ${c.rank <= 3 ? 'r' + c.rank : ''}">${c.rank}</span>` : ''}${avatar(c.name)}
+      <div class="main"><div class="nm" dir="auto">${esc(c.name)}${c.vip && S.clientsFilter !== 'vip' ? ' <span class="vip-tag" title="Top 20 client">👑</span>' : ''}</div><div class="ct">${contactLine(c)}</div>
+        ${c.last_order_at ? `<div class="cl-last ${daysAgo(c.last_order_at) >= QUIET_DAYS ? 'quiet' : ''}">Last order ${lastLabel(c.last_order_at)}</div>` : ''}</div>
       <div class="amt">${c.orders ? `<b class="num">${fmt(c.spent)}</b><span class="muted">${c.orders} order${c.orders === 1 ? '' : 's'} · ${esc(cur())}</span>` : '<span class="pill new">No orders yet</span>'}
         ${c.unpaid_count ? `<span class="pill unpaid">Owes ${fmt(c.unpaid_amount)}</span>` : ''}</div>
     </button>`).join('');
@@ -2000,16 +2018,32 @@
     let data;
     try { data = await api(`/api/clients/${id}`); } catch (e) { $('[data-body]', sh).innerHTML = `<p class="muted">${esc(e.message)}</p>`; return; }
     const paint = () => {
-      const { client: c, sales } = data;
+      const { client: c, sales, profile: P } = data;
+      const tags = clientTags(c);
       $('[data-body]', sh).innerHTML = `
         <div class="cl-hero">${avatar(c.name, 'lg')}
           <div class="cl-id"><div class="nm" dir="auto">${esc(c.name)}</div>
-            <div class="muted">Client since ${dateOnly(c.created_at)}${c.last_order_at ? ` · last order ${dateOnly(c.last_order_at)}` : ''}</div></div></div>
+            <div class="muted">Client since ${dateOnly(P && P.first_order_at && P.first_order_at < c.created_at ? P.first_order_at : c.created_at)}${c.last_order_at ? ` · last order ${lastLabel(c.last_order_at)}` : ''}</div></div></div>
+        ${tags.length ? `<div class="cl-tags">${tags.map(([k, l]) => `<span class="cl-tag ${k}">${esc(l)}</span>`).join('')}</div>` : ''}
         <div class="cl-stats">
           <div><span>Orders</span><b class="num">${c.orders}</b></div>
           <div><span>Spent</span><b class="num">${fmt(c.spent)}<small>${esc(cur())}</small></b></div>
           <div class="${c.unpaid_count ? 'owes' : ''}"><span>Not paid</span><b class="num">${fmt(c.unpaid_amount)}<small>${esc(cur())}</small></b></div>
         </div>
+        ${P && c.orders ? `<div class="cl-prof">
+          <div class="cp-facts">
+            <div><span>Average order</span><b class="num">${fmt(P.avg_order)} <small>${esc(cur())}</small></b></div>
+            <div><span>Pieces bought</span><b class="num">${P.pieces}${P.printed ? ` <small>· ${P.printed} printed</small>` : ''}</b></div>
+            <div><span>Comes back</span><b>${P.every_days != null ? everyLabel(P.every_days) : 'one order so far'}</b></div>
+            <div><span>Spend rank</span><b>${c.rank ? `#${c.rank} <small>of ${data.buyers}</small>` : '—'}</b></div>
+          </div>
+          ${P.sizes.length ? `<div class="cp-lbl">Usually buys</div><div class="cp-sizes">${P.sizes.map((x) => `<span class="cp-size"><b>${esc(x.size === 'ONE SIZE' ? '1SZ' : x.size)}</b>${esc(x.product)}<small>${x.n === x.of ? (x.of === 1 ? '1 piece' : `all ${x.of}`) : `${x.n} of ${x.of}`}</small></span>`).join('')}</div>` : ''}
+          ${P.colors.length ? `<div class="cp-lbl">Favourite colors</div><div class="cp-colors">${P.colors.map((x) => `<span><i class="sw" style="background:${esc(x.hex)}"></i>${esc(x.color)} <small>${x.n}</small></span>`).join('')}</div>` : ''}
+        </div>` : ''}
+        ${P && (P.catalog.orders || P.catalog.waiting.length) ? `<div class="cl-cat">
+          ${P.catalog.orders ? `<button class="cc-row" data-cat-orders>🛍️ ${P.catalog.orders} catalog order${P.catalog.orders === 1 ? '' : 's'}${P.catalog.open ? ` <span class="pill unpaid">${P.catalog.open} waiting</span>` : ''}${icon.chevron}</button>` : ''}
+          ${P.catalog.waiting.length ? `<button class="cc-row" data-cat-back>🔔 Waiting for ${P.catalog.waiting.map((w) => `${esc(w.product)} ${esc(w.color)} ${esc(w.size)}`).join(', ')}${icon.chevron}</button>` : ''}
+        </div>` : ''}
         ${c.phone || c.instagram ? `<div class="actions-grid cl-contact">
           ${c.phone ? `<a class="btn wa" href="https://wa.me/${waDigits(c.phone)}" target="_blank" rel="noopener">${icon.wa}${esc(c.phone)}</a>` : ''}
           ${c.instagram ? `<a class="btn ig" href="https://ig.me/m/${encodeURIComponent(c.instagram)}" target="_blank" rel="noopener">${icon.ig}@${esc(c.instagram)}</a>` : ''}
@@ -2023,8 +2057,13 @@
         <div class="label" style="margin:22px 0 10px">Orders${sales.length ? ` · ${sales.length}` : ''}</div>
         <div class="sales-list">${sales.length ? sales.map(saleRow).join('') : '<p class="muted" style="font-size:13px">No orders yet.</p>'}</div>`;
       $$('.sale', sh).forEach((b) => (b.onclick = () => openSaleDetail(+b.dataset.id).catch((e) => toast('err', e.message))));
-      $('[data-sell]', sh).onclick = () => { closeSheet(); openNewSale({ client: c }); };
-      $('[data-edit]', sh).onclick = () => openClientEditor(c, (saved) => { data.client = saved; paint(); });
+      $('[data-sell]', sh).onclick = () => {
+        const usual = P && P.sizes.map((x) => productById(x.product_id)).find((p) => p && !p.archived);
+        closeSheet(); openNewSale({ client: c, ...(usual ? { product_id: usual.id } : {}) });
+      };
+      $('[data-edit]', sh).onclick = () => openClientEditor(c, (saved) => { data.client = { ...data.client, ...saved }; paint(); });
+      const co = $('[data-cat-orders]', sh); if (co) co.onclick = () => openShopOrders();
+      const cb = $('[data-cat-back]', sh); if (cb) cb.onclick = () => openBackRequests();
       $('[data-remove]', sh).onclick = async () => {
         const ok = await confirmSheet(`Remove ${c.name}?`, 'They will be hidden from your clients. Their sales and receipts stay. If you sell to them again they come back.', 'Yes, remove', true);
         if (!ok) return;
