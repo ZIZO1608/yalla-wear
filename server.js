@@ -149,6 +149,35 @@ addColumn('products', 'wholesale_price', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('products', 'wholesale_min', 'INTEGER NOT NULL DEFAULT 1');
 insertSetting.run('gift_wrap_price', '0');
 
+// ---------- finance: costs, expenses ----------
+// Money is whole numbers: SYP as whole pounds, USD as cents. Every record that used a dollar amount
+// keeps the rate of that day, so changing today's rate never rewrites old profit.
+addColumn('products', 'cost', 'INTEGER CHECK (cost IS NULL OR cost >= 0)'); // NULL = not set yet
+addColumn('products', 'cost_currency', "TEXT NOT NULL DEFAULT 'SYP'");
+addColumn('products', 'print_front_cost', 'INTEGER NOT NULL DEFAULT 0 CHECK (print_front_cost >= 0)');
+addColumn('products', 'print_front_back_cost', 'INTEGER NOT NULL DEFAULT 0 CHECK (print_front_back_cost >= 0)');
+// cost of one piece (with its print) in SYP, frozen at the moment of the sale. NULL = sold before costs were set.
+addColumn('sale_items', 'unit_cost', 'INTEGER');
+addColumn('sale_items', 'usd_rate', 'INTEGER');
+// what a restock batch cost
+addColumn('movements', 'unit_cost', 'INTEGER');
+addColumn('movements', 'cost_amount', 'INTEGER');
+addColumn('movements', 'cost_currency', 'TEXT');
+addColumn('movements', 'usd_rate', 'INTEGER');
+db.exec(`
+CREATE TABLE IF NOT EXISTS expenses (
+  id INTEGER PRIMARY KEY, spent_on TEXT NOT NULL, category TEXT NOT NULL,
+  amount INTEGER NOT NULL CHECK (amount > 0), currency TEXT NOT NULL CHECK (currency IN ('SYP','USD')),
+  usd_rate INTEGER, amount_syp INTEGER NOT NULL CHECK (amount_syp >= 0),
+  paid_by TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, created_by TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT);
+CREATE INDEX IF NOT EXISTS idx_expenses_day ON expenses(spent_on);
+`);
+insertSetting.run('usd_rate', '');
+// what printing on a wholesaler's own piece costs you (SYP); '' = not set
+insertSetting.run('own_print_cost_front', '');
+insertSetting.run('own_print_cost_front_back', '');
+
 // ---------- helpers ----------
 const getSettings = () => Object.fromEntries(db.prepare('SELECT key, value FROM settings').all().map((r) => [r.key, r.value]));
 const int = (v, def = 0) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? n : def; };
@@ -157,6 +186,21 @@ class HttpError extends Error { constructor(status, msg) { super(msg); this.stat
 const cleanInstagram = (v) => String(v || '').trim()
   .replace(/^https?:\/\/(www\.)?instagram\.com\//i, '').replace(/^@+/, '').replace(/[/?#].*$/, '')
   .replace(/[^A-Za-z0-9._]/g, '').slice(0, 30);
+// SYP per 1 USD from settings, or null when nobody has set it yet
+const usdRate = () => { const r = int(getSettings().usd_rate, 0); return r > 0 ? r : null; };
+const currencyOf = (v) => (String(v).toUpperCase() === 'USD' ? 'USD' : 'SYP');
+// amount in its own minor units (SYP pounds / USD cents) → SYP; null if a dollar amount has no rate
+const toSyp = (amount, currency, rate) => {
+  if (amount == null) return null;
+  if (currency !== 'USD') return amount;
+  return rate ? Math.round((amount * rate) / 100) : null;
+};
+// one piece of this product with this print, in SYP at this rate (null if the cost is not set)
+const pieceCostSyp = (p, printType, rate) => {
+  if (p.cost == null) return null;
+  const extra = printType === 'front' ? p.print_front_cost : printType === 'front_back' ? p.print_front_back_cost : 0;
+  return toSyp(p.cost + (extra || 0), p.cost_currency, rate);
+};
 const ensureStockRows = () => db.prepare(`INSERT OR IGNORE INTO stock (color_id, size_id, qty)
   SELECT c.id, s.id, 0 FROM colors c JOIN sizes s ON s.product_id = c.product_id`).run();
 
@@ -172,6 +216,12 @@ function saveProduct(spec, productId) {
   const pfb = Math.max(0, int(spec.print_front_back));
   const wsPrice = Math.max(0, int(spec.wholesale_price));
   const wsMin = Math.max(1, int(spec.wholesale_min, 1));
+  // what one piece costs you: SYP pounds or USD cents. Empty = not set yet.
+  const cost = spec.cost == null || spec.cost === '' ? null : int(spec.cost, -1);
+  if (cost != null && cost < 0) throw new HttpError(400, 'Cost must be 0 or more');
+  const costCur = currencyOf(spec.cost_currency);
+  const pfc = Math.max(0, int(spec.print_front_cost));
+  const pfbc = Math.max(0, int(spec.print_front_back_cost));
   const colors = Array.isArray(spec.colors) ? spec.colors : [];
   const sizes = Array.isArray(spec.sizes) ? spec.sizes : [];
   const dup = (arr) => { const seen = new Set(); for (const a of arr) { const k = a.toLowerCase(); if (seen.has(k)) return a; seen.add(k); } return null; };
@@ -188,11 +238,17 @@ function saveProduct(spec, productId) {
       const r = db.prepare(`UPDATE products SET name=?, name_ar=?, price=?, printable=?, print_front=?, print_front_back=? WHERE id=?`)
         .run(name, String(spec.name_ar || '').trim().slice(0, 40), price, printable, pf, pfb, id);
       if (!r.changes) throw new HttpError(404, 'Product not found');
+      // only screens that show the cost send it; others (like wholesale) must not wipe it
+      if ('cost' in spec) {
+        db.prepare('UPDATE products SET cost=?, cost_currency=?, print_front_cost=?, print_front_back_cost=? WHERE id=?').run(cost, costCur, pfc, pfbc, id);
+      }
       if (spec.wholesale_price != null) db.prepare('UPDATE products SET wholesale_price=?, wholesale_min=? WHERE id=?').run(wsPrice, wsMin, id);
     } else {
       const sort = db.prepare('SELECT COALESCE(MAX(sort),0)+1 n FROM products').get().n;
-      id = db.prepare(`INSERT INTO products (name,name_ar,price,printable,print_front,print_front_back,sort,created_at)
-        VALUES (?,?,?,?,?,?,?,?)`).run(name, String(spec.name_ar || '').trim().slice(0, 40), price, printable, pf, pfb, sort, nowISO()).lastInsertRowid;
+      id = db.prepare(`INSERT INTO products (name,name_ar,price,printable,print_front,print_front_back,sort,created_at,
+          cost,cost_currency,print_front_cost,print_front_back_cost)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(name, String(spec.name_ar || '').trim().slice(0, 40), price, printable, pf, pfb, sort, nowISO(),
+        cost, costCur, pfc, pfbc).lastInsertRowid;
       db.prepare('UPDATE products SET wholesale_price=?, wholesale_min=? WHERE id=?').run(wsPrice, wsMin, id);
     }
     // colors: update by id, revive by name, else insert; anything left out gets archived (history stays intact)
@@ -406,7 +462,7 @@ function liveLine(colorId, sizeId) {
   const v = db.prepare(`SELECT st.qty have, c.id color_id, c.name color, c.name_ar color_ar, c.hex, c.archived ca,
       s.id size_id, s.name size, s.archived sa, s.product_id s_pid,
       p.id product_id, p.name product, p.name_ar product_ar, p.price, p.printable, p.print_front, p.print_front_back, p.archived pa,
-      p.wholesale_price, p.wholesale_min
+      p.wholesale_price, p.wholesale_min, p.cost, p.cost_currency, p.print_front_cost, p.print_front_back_cost
     FROM stock st JOIN colors c ON c.id = st.color_id JOIN sizes s ON s.id = st.size_id JOIN products p ON p.id = c.product_id
     WHERE st.color_id = ? AND st.size_id = ?`).get(int(colorId), int(sizeId));
   if (!v || v.s_pid !== v.product_id || v.ca || v.sa || v.pa) throw new HttpError(400, 'That item is not available any more — refresh');
@@ -431,6 +487,7 @@ function giftFields(b) {
 // lines without an id are new and read the product as it is now. Free lines cost 0.
 function buildSaleLines(rawItems, oldItems = []) {
   if (!Array.isArray(rawItems) || rawItems.length === 0) throw new HttpError(400, 'Add at least one item');
+  const rate = usdRate();
   return rawItems.map((it) => {
     const qty = int(it.qty);
     if (qty <= 0) throw new HttpError(400, 'Quantity must be at least 1');
@@ -439,7 +496,7 @@ function buildSaleLines(rawItems, oldItems = []) {
     if (it.id && !old) throw new HttpError(400, 'That line is not in this sale any more — refresh');
     let line;
     if (old) {
-      const p = db.prepare('SELECT printable, print_front, print_front_back FROM products WHERE id = ?').get(old.product_id) || { printable: 0 };
+      const p = db.prepare('SELECT printable, print_front, print_front_back, cost, cost_currency, print_front_cost, print_front_back_cost FROM products WHERE id = ?').get(old.product_id) || { printable: 0, cost: null };
       const printType = it.print_type == null ? old.print_type : (it.print_type === old.print_type ? old.print_type : cleanPrint(p.printable, it.print_type));
       line = {
         id: old.id, product_id: old.product_id, color_id: old.color_id, size_id: old.size_id,
@@ -447,10 +504,16 @@ function buildSaleLines(rawItems, oldItems = []) {
         printType, printPrice: printType === old.print_type ? old.print_price : printPriceFor(p, printType),
         unit: it.unit_price == null || it.unit_price === '' ? old.unit_price : int(it.unit_price),
       };
+      // a kept line keeps the cost it was sold with; a changed print is costed again at today's cost
+      const fresh = printType !== old.print_type || old.unit_cost == null;
+      line.unitCost = fresh ? pieceCostSyp(p, printType, rate) : old.unit_cost;
+      line.costRate = fresh ? (p.cost_currency === 'USD' && line.unitCost != null ? rate : null) : old.usd_rate;
     } else {
       const v = liveLine(it.color_id, it.size_id);
       const printType = cleanPrint(v.printable, it.print_type);
       line = { ...v, printType, printPrice: printPriceFor(v, printType), unit: it.unit_price == null || it.unit_price === '' ? v.price : int(it.unit_price) };
+      line.unitCost = pieceCostSyp(v, printType, rate);
+      line.costRate = v.cost_currency === 'USD' && line.unitCost != null ? rate : null;
     }
     if (line.unit < 0) throw new HttpError(400, 'Price cannot be negative');
     if (free) { line.unit = 0; line.printPrice = 0; }
@@ -487,9 +550,9 @@ const saleMoney = (lines, b, gift) => {
   return { subtotal, discount, total: subtotal - discount + gift.gift_wrap };
 };
 const insertSaleLine = (saleId, l) => db.prepare(`INSERT INTO sale_items (sale_id,product_id,color_id,size_id,product_name,product_name_ar,color_name,color_name_ar,color_hex,size_name,
-    qty,unit_price,print_type,print_price,line_total,free) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    qty,unit_price,print_type,print_price,line_total,free,unit_cost,usd_rate) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
   .run(saleId, l.product_id, l.color_id, l.size_id, l.product, l.product_ar, l.color, l.color_ar, l.hex, l.size,
-    l.qty, l.unit, l.printType, l.printPrice, (l.unit + l.printPrice) * l.qty, l.free);
+    l.qty, l.unit, l.printType, l.printPrice, (l.unit + l.printPrice) * l.qty, l.free, l.unitCost ?? null, l.costRate ?? null);
 
 app.post('/api/sales', auth, (req, res, next) => {
   try {
@@ -539,8 +602,8 @@ app.put('/api/sales/:id', auth, (req, res, next) => {
       for (const o of oldItems) if (!keep.has(o.id)) db.prepare('DELETE FROM sale_items WHERE id = ?').run(o.id);
       for (const l of lines) {
         if (l.id) {
-          db.prepare('UPDATE sale_items SET qty=?, unit_price=?, print_type=?, print_price=?, line_total=?, free=? WHERE id=?')
-            .run(l.qty, l.unit, l.printType, l.printPrice, (l.unit + l.printPrice) * l.qty, l.free, l.id);
+          db.prepare('UPDATE sale_items SET qty=?, unit_price=?, print_type=?, print_price=?, line_total=?, free=?, unit_cost=?, usd_rate=? WHERE id=?')
+            .run(l.qty, l.unit, l.printType, l.printPrice, (l.unit + l.printPrice) * l.qty, l.free, l.unitCost ?? null, l.costRate ?? null, l.id);
         } else insertSaleLine(id, l);
       }
       const phone = str(b.customer_phone, 30), instagram = cleanInstagram(b.customer_instagram);
@@ -575,7 +638,7 @@ app.get('/api/sales', auth, (req, res) => {
 app.get('/api/sales/:id', auth, (req, res) => {
   const sale = saleWithItems(int(req.params.id));
   if (!sale) return res.status(404).json({ error: 'Sale not found' });
-  res.json({ sale });
+  res.json({ sale, profit: saleProfit(sale.id) });
 });
 
 app.post('/api/sales/:id/cancel', auth, (req, res, next) => {
@@ -679,16 +742,44 @@ app.post('/api/restock', auth, (req, res, next) => {
   try {
     const items = Array.isArray(req.body.items) ? req.body.items.filter((i) => int(i.qty) > 0) : [];
     if (!items.length) throw new HttpError(400, 'Nothing to add');
+    // optional: what one piece of this batch cost (SYP pounds or USD cents)
+    const b = req.body;
+    const costAmount = b.cost_amount == null || b.cost_amount === '' ? null : int(b.cost_amount, -1);
+    if (costAmount != null && costAmount < 0) throw new HttpError(400, 'Cost must be 0 or more');
+    const costCur = currencyOf(b.cost_currency);
+    const rate = costCur === 'USD' && costAmount != null ? int(b.usd_rate, 0) : 0;
+    if (costCur === 'USD' && costAmount != null && rate <= 0) throw new HttpError(400, 'Type the dollar rate for this batch');
+    const unitCost = costAmount == null ? null : toSyp(costAmount, costCur, rate);
     const now = nowISO();
     db.transaction(() => {
       ensureStockRows();
+      const pids = new Set();
       for (const it of items) {
-        const ok = db.prepare('SELECT 1 FROM colors c JOIN sizes s ON s.product_id = c.product_id WHERE c.id = ? AND s.id = ?').get(int(it.color_id), int(it.size_id));
+        const ok = db.prepare('SELECT c.product_id pid FROM colors c JOIN sizes s ON s.product_id = c.product_id WHERE c.id = ? AND s.id = ?').get(int(it.color_id), int(it.size_id));
         if (!ok) throw new HttpError(400, 'Unknown color/size');
+        pids.add(ok.pid);
         db.prepare('UPDATE stock SET qty = qty + ? WHERE color_id = ? AND size_id = ?').run(int(it.qty), int(it.color_id), int(it.size_id));
-        db.prepare(`INSERT INTO movements (created_at,created_by,color_id,size_id,delta,reason,note) VALUES (?,?,?,?,?,'restock',?)`)
-          .run(now, req.user, int(it.color_id), int(it.size_id), int(it.qty), String(req.body.note || '').slice(0, 200));
+        db.prepare(`INSERT INTO movements (created_at,created_by,color_id,size_id,delta,reason,note,unit_cost,cost_amount,cost_currency,usd_rate)
+          VALUES (?,?,?,?,?,'restock',?,?,?,?,?)`)
+          .run(now, req.user, int(it.color_id), int(it.size_id), int(it.qty), String(b.note || '').slice(0, 200),
+            unitCost, costAmount, costAmount == null ? null : costCur, rate || null);
       }
+      if (costAmount != null && b.update_product !== false) {
+        for (const pid of pids) {
+          const p = db.prepare('SELECT cost_currency, print_front_cost pf, print_front_back_cost pfb FROM products WHERE id = ?').get(pid);
+          let pf = p.pf, pfb = p.pfb;
+          if (p.cost_currency !== costCur) {
+            // print costs share the product's currency: convert them so $1.00 never turns into 100 SYP
+            const r = rate || usdRate();
+            if (!r) continue; // no rate to convert with: keep the old cost rather than guess
+            const conv = (v) => (costCur === 'USD' ? Math.round((v * 100) / r) : Math.round((v * r) / 100));
+            pf = conv(pf); pfb = conv(pfb);
+          }
+          db.prepare('UPDATE products SET cost = ?, cost_currency = ?, print_front_cost = ?, print_front_back_cost = ? WHERE id = ?')
+            .run(costAmount, costCur, pf, pfb, pid);
+        }
+      }
+      if (rate) db.prepare("UPDATE settings SET value = ? WHERE key = 'usd_rate'").run(String(rate));
     })();
     res.json({ state: buildState() });
   } catch (e) { next(e); }
@@ -739,6 +830,232 @@ app.get('/api/movements', auth, (req, res) => {
       JOIN colors c ON c.id = m.color_id JOIN sizes s ON s.id = m.size_id JOIN products p ON p.id = c.product_id
       ORDER BY m.id DESC LIMIT 250`).all(),
   });
+});
+
+// ---- finance ----
+// Profit = what clients paid (after discount) − what those pieces cost you − expenses.
+// Each sale line keeps the cost it had on the day it was sold. Lines sold before costs were set use
+// today's product cost and are marked "estimated"; lines with no cost at all are counted as missing.
+const EXPENSE_CATEGORIES = ['ads', 'delivery', 'packaging', 'printing', 'supplies', 'rent', 'salaries', 'other'];
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+// a calendar day (Damascus time, the server's TZ) → the ISO instant it starts
+const dayStartISO = (day) => new Date(`${day}T00:00:00`).toISOString();
+const localDay = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const nextDay = (day) => { const d = new Date(`${day}T12:00:00`); d.setDate(d.getDate() + 1); return localDay(d); };
+
+const productsById = () => new Map(db.prepare('SELECT * FROM products').all().map((p) => [p.id, p]));
+function lineCost(line, prods, rate) {
+  if (line.unit_cost != null) return { cost: line.unit_cost * line.qty, estimated: false };
+  const p = prods.get(line.product_id);
+  const each = p ? pieceCostSyp(p, line.print_type, rate) : null;
+  return each == null ? { cost: null, estimated: false } : { cost: each * line.qty, estimated: true };
+}
+
+// cost and profit of one sale, for the logged-in app only (never on the public receipt)
+function saleProfit(id) {
+  const sale = db.prepare('SELECT total FROM sales WHERE id = ?').get(id);
+  if (!sale) return null;
+  const prods = productsById(), rate = usdRate();
+  let cost = 0, estimated = false, missing = 0;
+  for (const l of db.prepare('SELECT product_id, qty, print_type, unit_cost FROM sale_items WHERE sale_id = ?').all(id)) {
+    const c = lineCost(l, prods, rate);
+    if (c.cost == null) missing += l.qty; else { cost += c.cost; estimated = estimated || c.estimated; }
+  }
+  return { revenue: sale.total, cost, profit: sale.total - cost, estimated, missing_pieces: missing };
+}
+
+const WS_LIVE = "('accepted','production','ready','delivered')"; // wholesale orders that count as sold
+function financeReport(from, to) {
+  const start = dayStartISO(from), end = dayStartISO(nextDay(to));
+  const prods = productsById(), rate = usdRate();
+  const st = getSettings();
+  const ownCost = { front: int(st.own_print_cost_front, 0) || null, front_back: int(st.own_print_cost_front_back, 0) || null, none: 0 };
+  let cogs = 0, cogsEstimated = 0, missingPieces = 0, pieces = 0;
+  const byProduct = new Map(), byItem = new Map();
+  const blank = (key, name) => ({ key, name, pieces: 0, revenue: 0, cost: 0, costed_revenue: 0, missing_pieces: 0, estimated: false, wholesale: 0 });
+  // one sold line: its share of the money, its cost (or missing), and where it goes in the breakdowns
+  const addLine = (key, name, qty, revenue, c, item, isWholesale) => {
+    pieces += qty;
+    const bp = byProduct.get(key) || blank(key, name);
+    bp.pieces += qty; bp.revenue += revenue;
+    if (isWholesale) bp.wholesale += revenue;
+    if (c.cost == null) { missingPieces += qty; bp.missing_pieces += qty; }
+    else {
+      cogs += c.cost; bp.cost += c.cost; bp.costed_revenue += revenue;
+      if (c.estimated) { cogsEstimated += c.cost; bp.estimated = true; }
+    }
+    byProduct.set(key, bp);
+    if (item) {
+      const k = `${item.color_id}:${item.size_id}`;
+      const bi = byItem.get(k) || { product: item.product_name, color: item.color_name, hex: item.color_hex, size: item.size_name, n: 0 };
+      bi.n += qty; byItem.set(k, bi);
+    }
+  };
+
+  // shop sales. Free lines and gifts bring no money but their pieces still cost you.
+  const sales = db.prepare(`SELECT id, subtotal, discount, total, paid, gift_wrap FROM sales
+    WHERE cancelled_at IS NULL AND created_at >= ? AND created_at < ?`).all(start, end);
+  const saleById = new Map(sales.map((s) => [s.id, s]));
+  for (const l of db.prepare(`SELECT i.* FROM sale_items i JOIN sales s ON s.id = i.sale_id
+    WHERE s.cancelled_at IS NULL AND s.created_at >= ? AND s.created_at < ?`).all(start, end)) {
+    const s = saleById.get(l.sale_id);
+    // the discount is shared over the lines by their size; the gift-wrap fee is counted on its own
+    const revenue = s.subtotal > 0 ? Math.round((l.line_total * (s.subtotal - s.discount)) / s.subtotal) : 0;
+    addLine(l.product_id, prods.get(l.product_id)?.name || l.product_name, l.qty, revenue, lineCost(l, prods, rate), l, false);
+  }
+  const giftWrap = sales.reduce((t, s) => t + (s.gift_wrap || 0), 0);
+
+  // wholesale orders (accepted and later). Their lines have no saved cost, so today's cost is used (estimated).
+  const orders = db.prepare(`SELECT id, subtotal, total, paid FROM ws_orders WHERE status IN ${WS_LIVE} AND created_at >= ? AND created_at < ?`).all(start, end);
+  const orderById = new Map(orders.map((o) => [o.id, o]));
+  for (const l of db.prepare(`SELECT i.* FROM ws_order_items i JOIN ws_orders o ON o.id = i.order_id
+    WHERE o.status IN ${WS_LIVE} AND o.created_at >= ? AND o.created_at < ?`).all(start, end)) {
+    const o = orderById.get(l.order_id);
+    const revenue = o.subtotal > 0 ? Math.round((l.line_total * o.total) / o.subtotal) : 0;
+    if (l.own) {
+      // the wholesaler brought the piece: you only pay for the print
+      const each = ownCost[l.print_type] ?? null;
+      addLine('own', "Printing on wholesalers' own pieces", l.qty, revenue, { cost: each == null ? null : each * l.qty, estimated: false }, null, true);
+    } else {
+      addLine(l.product_id, prods.get(l.product_id)?.name || l.product_name, l.qty, revenue, lineCost({ ...l, unit_cost: null }, prods, rate), l, true);
+    }
+  }
+
+  const shopRevenue = sales.reduce((t, s) => t + s.total, 0);
+  const wsRevenue = orders.reduce((t, o) => t + o.total, 0);
+  const revenue = shopRevenue + wsRevenue;
+  // profit only counts lines whose cost is known, so a missing cost never shows as pure profit
+  const costedRevenue = [...byProduct.values()].reduce((t, p) => t + p.costed_revenue, 0) + giftWrap;
+  const gross = costedRevenue - cogs;
+
+  const expenses = db.prepare(`SELECT * FROM expenses WHERE deleted_at IS NULL AND spent_on >= ? AND spent_on <= ?
+    ORDER BY spent_on DESC, id DESC`).all(from, to);
+  const expensesTotal = expenses.reduce((t, e) => t + e.amount_syp, 0);
+  const byCat = {};
+  for (const e of expenses) byCat[e.category] = (byCat[e.category] || 0) + e.amount_syp;
+  const paidBy = {};
+  for (const e of expenses) paidBy[e.paid_by] = (paidBy[e.paid_by] || 0) + e.amount_syp;
+
+  // what is on the shelf right now
+  let stockCost = 0, stockRetail = 0, stockPieces = 0, stockMissing = 0;
+  for (const r of db.prepare(`SELECT st.qty, p.id pid ${ACTIVE_STOCK} AND st.qty > 0`).all()) {
+    const p = prods.get(r.pid);
+    stockPieces += r.qty; stockRetail += r.qty * p.price;
+    const each = pieceCostSyp(p, 'none', rate);
+    if (each == null) stockMissing += r.qty; else stockCost += r.qty * each;
+  }
+  const slow = db.prepare(`SELECT p.name product, c.name color, c.hex, s.name size, st.qty,
+      MAX(COALESCE((SELECT MAX(x.created_at) FROM sale_items i JOIN sales x ON x.id = i.sale_id
+        WHERE i.color_id = st.color_id AND i.size_id = st.size_id AND x.cancelled_at IS NULL), ''),
+        COALESCE((SELECT MAX(o.created_at) FROM ws_order_items w JOIN ws_orders o ON o.id = w.order_id
+        WHERE w.color_id = st.color_id AND w.size_id = st.size_id AND o.status IN ${WS_LIVE}), '')) last_sold
+    ${ACTIVE_STOCK} AND st.qty > 0`).all()
+    .map((r) => ({ ...r, last_sold: r.last_sold || null }))
+    .filter((r) => !r.last_sold || r.last_sold < new Date(Date.now() - 30 * 864e5).toISOString())
+    .sort((a, b) => b.qty - a.qty).slice(0, 8);
+  const owed = db.prepare('SELECT COUNT(*) n, COALESCE(SUM(total),0) amount FROM sales WHERE cancelled_at IS NULL AND paid = 0').get();
+  const wsOwed = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(total),0) amount FROM ws_orders WHERE status IN ${WS_LIVE} AND paid = 0`).get();
+
+  return {
+    from, to, usd_rate: rate,
+    sales_count: sales.length, ws_orders_count: orders.length, pieces, revenue,
+    shop_revenue: shopRevenue, wholesale_revenue: wsRevenue, gift_wrap: giftWrap,
+    discounts: sales.reduce((t, s) => t + s.discount, 0),
+    unpaid_in_range: sales.filter((s) => !s.paid).reduce((t, s) => t + s.total, 0) + orders.filter((o) => !o.paid).reduce((t, o) => t + o.total, 0),
+    costed_revenue: costedRevenue, cogs, cogs_estimated: cogsEstimated, missing_cost_pieces: missingPieces,
+    own_print_cost_missing: (ownCost.front == null || ownCost.front_back == null) && (byProduct.get('own')?.missing_pieces || 0) > 0,
+    gross_profit: gross, expenses_total: expensesTotal, net_profit: gross - expensesTotal,
+    margin: costedRevenue > 0 ? gross / costedRevenue : null,
+    by_product: [...byProduct.values()].map((p) => ({ ...p, profit: p.costed_revenue - p.cost }))
+      .sort((a, b) => b.profit - a.profit),
+    top_items: [...byItem.values()].sort((a, b) => b.n - a.n).slice(0, 5),
+    expenses_by_category: Object.entries(byCat).map(([category, amount]) => ({ category, amount })).sort((a, b) => b.amount - a.amount),
+    expenses_by_person: Object.entries(paidBy).map(([who, amount]) => ({ who, amount })).sort((a, b) => b.amount - a.amount),
+    expenses,
+    stock: { pieces: stockPieces, cost: stockCost, retail: stockRetail, missing_pieces: stockMissing },
+    slow_stock: slow,
+    owed: { count: owed.n, amount: owed.amount, ws_count: wsOwed.n, ws_amount: wsOwed.amount },
+  };
+}
+
+app.get('/api/finance', auth, (req, res, next) => {
+  try {
+    const today = localDay();
+    const from = DAY_RE.test(req.query.from) ? req.query.from : today.slice(0, 8) + '01';
+    const to = DAY_RE.test(req.query.to) ? req.query.to : today;
+    if (from > to) throw new HttpError(400, 'The start date is after the end date');
+    res.json(financeReport(from, to));
+  } catch (e) { next(e); }
+});
+
+function readExpense(b, user) {
+  const spentOn = DAY_RE.test(b.spent_on) ? b.spent_on : localDay();
+  const category = EXPENSE_CATEGORIES.includes(b.category) ? b.category : null;
+  if (!category) throw new HttpError(400, 'Pick what the money was for');
+  const amount = int(b.amount, 0);
+  if (amount <= 0) throw new HttpError(400, 'Type the amount');
+  const currency = currencyOf(b.currency);
+  const rate = currency === 'USD' ? int(b.usd_rate, 0) : null;
+  if (currency === 'USD' && !(rate > 0)) throw new HttpError(400, 'Type the dollar rate');
+  const paidBy = String(b.paid_by || user).trim().toLowerCase().slice(0, 30);
+  if (paidBy !== 'shop' && !USERS[paidBy]) throw new HttpError(400, 'Pick who paid');
+  return { spentOn, category, amount, currency, rate, amountSyp: toSyp(amount, currency, rate), paidBy, note: String(b.note || '').trim().slice(0, 200) };
+}
+
+app.post('/api/expenses', auth, (req, res, next) => {
+  try {
+    const e = readExpense(req.body || {}, req.user);
+    const id = db.transaction(() => {
+      if (e.rate) db.prepare("UPDATE settings SET value = ? WHERE key = 'usd_rate'").run(String(e.rate));
+      return db.prepare(`INSERT INTO expenses (spent_on,category,amount,currency,usd_rate,amount_syp,paid_by,note,created_at,created_by)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`).run(e.spentOn, e.category, e.amount, e.currency, e.rate, e.amountSyp, e.paidBy, e.note, nowISO(), req.user).lastInsertRowid;
+    })();
+    res.json({ expense: db.prepare('SELECT * FROM expenses WHERE id = ?').get(id), state: buildState() });
+  } catch (err) { next(err); }
+});
+
+app.put('/api/expenses/:id', auth, (req, res, next) => {
+  try {
+    const e = readExpense(req.body || {}, req.user);
+    const r = db.prepare(`UPDATE expenses SET spent_on=?, category=?, amount=?, currency=?, usd_rate=?, amount_syp=?, paid_by=?, note=?
+      WHERE id = ? AND deleted_at IS NULL`).run(e.spentOn, e.category, e.amount, e.currency, e.rate, e.amountSyp, e.paidBy, e.note, int(req.params.id));
+    if (!r.changes) throw new HttpError(404, 'Expense not found');
+    res.json({ expense: db.prepare('SELECT * FROM expenses WHERE id = ?').get(int(req.params.id)) });
+  } catch (err) { next(err); }
+});
+
+// delete keeps the row (so it can be undone); deleted: false brings it back
+app.post('/api/expenses/:id/delete', auth, (req, res, next) => {
+  try {
+    const del = req.body?.deleted !== false;
+    const r = db.prepare('UPDATE expenses SET deleted_at = ?, deleted_by = ? WHERE id = ?')
+      .run(del ? nowISO() : null, del ? req.user : null, int(req.params.id));
+    if (!r.changes) throw new HttpError(404, 'Expense not found');
+    res.json({ ok: true });
+  } catch (err) { next(err); }
+});
+
+app.get('/api/export/finance.csv', auth, (req, res) => {
+  const today = localDay();
+  const from = DAY_RE.test(req.query.from) ? req.query.from : today.slice(0, 8) + '01';
+  const to = DAY_RE.test(req.query.to) ? req.query.to : today;
+  const f = financeReport(from, to);
+  const esc = (v) => { const t = v == null ? '' : String(v); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+  const rows = [
+    ['Yalla Wear profit report', `${from} to ${to}`], [],
+    ['Shop sales', f.sales_count], ['Wholesale orders', f.ws_orders_count], ['Pieces sold', f.pieces],
+    ['Money in (after discounts)', f.revenue], ['  from shop sales', f.shop_revenue], ['  from wholesale', f.wholesale_revenue], ['  of which gift wrapping', f.gift_wrap],
+    ['Discounts given', f.discounts],
+    ['Not paid yet (in this period)', f.unpaid_in_range], ['Cost of pieces sold', f.cogs], ['Gross profit', f.gross_profit],
+    ['Expenses', f.expenses_total], ['Net profit', f.net_profit], ['Pieces with no cost set', f.missing_cost_pieces], [],
+    ['Product', 'Pieces', 'Money in', 'Cost', 'Profit'],
+    ...f.by_product.map((p) => [p.name, p.pieces, p.revenue, p.cost, p.profit]), [],
+    ['Expense date', 'For', 'Amount', 'Currency', 'Rate', 'Amount SYP', 'Paid by', 'Note'],
+    ...f.expenses.map((e) => [e.spent_on, e.category, e.currency === 'USD' ? (e.amount / 100).toFixed(2) : e.amount, e.currency, e.usd_rate || '', e.amount_syp, e.paid_by, e.note]),
+  ];
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="yalla-profit-${from}-to-${to}.csv"`);
+  res.send('﻿' + rows.map((r) => r.map(esc).join(',')).join('\n'));
 });
 
 // ---- receipts: rendered in the browser (Arabic shaping + brand fonts), stored here behind a private link ----
@@ -873,7 +1190,8 @@ app.get('/api/export/clients.csv', auth, (req, res) => {
 // ---- settings ----
 app.put('/api/settings', auth, (req, res, next) => {
   try {
-    const numeric = ['low_threshold', 'high_threshold', 'gift_wrap_price', 'ws_own_front', 'ws_own_front_back'];
+    // usd_rate and own_print_cost_*: 0 means not set
+    const numeric = ['low_threshold', 'high_threshold', 'gift_wrap_price', 'ws_own_front', 'ws_own_front_back', 'usd_rate', 'own_print_cost_front', 'own_print_cost_front_back'];
     const text = ['currency', 'shop_phone', 'shop_instagram', 'receipt_note', 'logo', 'ws_welcome', 'ws_show_stock', 'design_user', 'print_user', 'design_phone', 'print_phone'];
     const up = db.prepare('UPDATE settings SET value = ? WHERE key = ?');
     db.transaction(() => {

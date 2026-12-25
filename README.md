@@ -41,6 +41,14 @@ The stock and sales tracker for Yalla Wear. You and Zohrab log in from your phon
   - Works on Android (Chrome) and computers too. Needs HTTPS (it's on with your Coolify domain).
 - **Sales log.** Search by client, @instagram or product, filter by not paid or cancelled, mark as paid, or cancel (the stock goes back). You can export to Excel (CSV).
 - **Alerts.** A stock check shows when you open the app, plus a notice after every sale when something is running out or there are too many.
+- **Cost and profit.** Each product has a cost per piece (in SYP or USD), plus what front and front + back printing costs you. The product editor shows what you make per piece as you type. Every sale saves the cost on the day it was sold, so a new dollar rate or a new supplier price never changes old profit. A restock can record what that batch cost and update the product's cost.
+- **Expenses.** Ads, delivery, packaging, printing, supplies, rent, salaries, other. Each one records the amount (SYP or USD with that day's rate), the date, who paid (you, Zohrab or shop cash) and a note. Deleting has an Undo.
+- **Finance tab.** Pick today, 7 days, this month, last month, this year or your own dates. It shows net profit, money in, gross profit and margin, expenses, how the profit adds up, profit per product, where the money went, who paid what, what the stock on the shelf cost you and is worth, how much clients owe, best sellers, and stock that hasn't sold in 30 days. Export it to Excel too.
+  - **Dollar rate:** the button at the top of Finance. New sales and dollar costs use it.
+  - Wholesale orders count once they're accepted. Their pieces use today's cost (*estimated*). Printing on a wholesaler's own piece uses the print costs you set next to the dollar rate.
+  - Free pieces and gifts still count their cost. Gift-wrap fees count as money in.
+  - Editing a sale keeps the cost it was sold with. Only new lines or a changed print use today's cost.
+  - Sales from before costs were added use today's cost and are marked *estimated*. Products with no cost are left out of the profit and named in a warning, so a missing cost never shows up as pure profit.
 - **Two phones.** Stock syncs between you and Zohrab every 15 seconds, and right away when you reopen the app.
 - **Settings.** Products (edit or restore), alert levels, shop phone and Instagram for the receipt, a custom logo, and **Download backup**.
 

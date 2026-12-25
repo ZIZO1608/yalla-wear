@@ -1046,3 +1046,62 @@ section.wp { margin-bottom: 26px; padding: 0; }
 .swipe.peek .su-del, .swipe.peek .su-paid { animation: peek-label 1.3s ease .1s; }
 @keyframes peek-label { 10%, 85% { opacity: 1; transform: none; } }
 @media (hover: hover) and (pointer: fine) { .swipe-hint { display: none; } }
+/* ---------- finance ---------- */
+.pos { color: var(--mint); }
+.neg { color: var(--red); }
+.warn-text { color: var(--amber); }
+.kpi.neg { border-color: rgba(255, 92, 108, .35); background: linear-gradient(135deg, rgba(255, 92, 108, .14), rgba(255, 92, 108, .03)); }
+.kpi.neg .kpi-value { color: var(--red); }
+.fin-range { margin-bottom: 14px; }
+.fin-range .chips { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
+.fin-range .chips::-webkit-scrollbar { display: none; }
+.fin-range .chip { flex: none; }
+.fin-dates { margin-top: 12px; }
+.fin-dates .field { margin-bottom: 0; }
+.fin-warn { background: var(--amber-soft); border: 1px solid rgba(255, 194, 75, .35); color: var(--text); border-radius: 14px; padding: 11px 14px; font-size: 14px; margin-bottom: 10px; line-height: 1.5; }
+.fin-warn.soft { background: var(--surface); border-color: var(--line-2); color: var(--muted); font-size: 13px; }
+.fin-warn .link-btn { margin-right: 10px; }
+.fin-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+.calc .cl { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; font-size: 14px; border-bottom: 1px dashed var(--line); }
+.calc .cl span:first-child { color: var(--muted); }
+.calc .cl.sub { font-size: 12px; padding: 4px 0; }
+.calc .cl.total { border-bottom: 1px solid var(--line-2); font-weight: 700; }
+.calc .cl.total span:first-child, .calc .cl.grand span:first-child { color: var(--text); }
+.calc .cl.grand { border-bottom: 0; padding-top: 12px; font-weight: 800; align-items: baseline; }
+.calc .cl.grand .num { font-family: var(--display); font-size: 30px; font-weight: 400; letter-spacing: .5px; }
+.calc .cl.grand small { font-family: var(--ui); font-size: 12px; color: var(--muted); }
+.fp { padding: 8px 0; }
+.fp + .fp { border-top: 1px solid var(--line); }
+.fp-top { display: flex; justify-content: space-between; gap: 10px; font-size: 14px; }
+.fp-top .num { font-weight: 700; }
+.fp-bar { height: 6px; border-radius: 3px; background: var(--bg-2); margin: 7px 0 5px; overflow: hidden; }
+.fp-bar i { display: block; height: 100%; border-radius: 3px; background: var(--mint); transition: width .5s cubic-bezier(.2, .8, .2, 1); }
+.fp-bar i.neg { background: var(--red); }
+.fp-bar i.exp { background: var(--amber); }
+.fp-sub { font-size: 12px; color: var(--muted); }
+.who-paid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.exp-list { padding: 6px 8px; max-height: 420px; overflow: auto; }
+.exp-row { width: 100%; display: flex; align-items: center; gap: 12px; padding: 10px 8px; border: 0; background: transparent; text-align: left; border-radius: 12px; }
+.exp-row + .exp-row { border-top: 1px solid var(--line); }
+.exp-row:active { background: var(--bg-2); }
+.exp-ic { width: 36px; height: 36px; border-radius: 10px; background: var(--bg-2); display: grid; place-items: center; flex: none; font-size: 17px; }
+.exp-main { flex: 1; min-width: 0; }
+.exp-main b { display: block; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.exp-main small { display: block; font-size: 12px; color: var(--muted); }
+.exp-amt { font-weight: 700; text-align: right; }
+.exp-amt small { display: block; font-size: 11px; color: var(--muted); font-weight: 600; }
+.rank { width: 20px; color: var(--muted); font-weight: 700; font-size: 13px; text-align: center; }
+.profit-hint { background: var(--bg-2); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; font-size: 13px; }
+.ph-line { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; }
+.ph-line span:first-child { color: var(--muted); }
+.ph-line small { color: var(--muted); }
+.link-btn.sm { font-size: 13px; }
+.sale-profit { display: flex; flex-direction: column; gap: 3px; background: var(--bg-2); border: 1px dashed var(--line-2); border-radius: 12px; padding: 10px 12px; margin: 0 0 14px; font-size: 14px; }
+.sale-profit small { font-size: 12px; }
+.kpis.fin-kpis { grid-template-columns: repeat(4, 1fr); }
+@media (max-width: 760px) {
+  .fin-grid { grid-template-columns: 1fr; }
+  .kpis.fin-kpis { grid-template-columns: 1fr 1fr; }
+  .kpis.fin-kpis .kpi:nth-child(3) { grid-column: auto; }
+}
+@media (max-width: 400px) { .tab { padding: 12px 12px; } }

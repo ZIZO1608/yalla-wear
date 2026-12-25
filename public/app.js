@@ -13,6 +13,31 @@
   const dateFmt = (iso) => new Intl.DateTimeFormat('en-GB', { timeZone: TZ, day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(iso)).replace(',', ' ·');
   const dateOnly = (iso) => new Intl.DateTimeFormat('en-GB', { timeZone: TZ, day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(iso));
   const invNo = (id) => 'YW-' + String(id).padStart(4, '0');
+  // ---- money in two currencies: SYP as whole pounds, USD as cents ----
+  const usdRate = () => Number(S.data?.settings.usd_rate) || 0;
+  const usd = (cents) => '$' + (Number(cents) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const inCur = (amount, currency) => (currency === 'USD' ? usd(amount) : money(amount));
+  // what the person typed (dollars like 4.5, or pounds) → stored minor units; '' stays empty
+  const toMinor = (v, currency) => {
+    const t = String(v ?? '').replace(/,/g, '').trim();
+    if (t === '' || !Number.isFinite(Number(t))) return null;
+    return Math.round(Number(t) * (currency === 'USD' ? 100 : 1));
+  };
+  const fromMinor = (v, currency) => (v == null ? '' : currency === 'USD' ? String(v / 100) : String(v));
+  const toSyp = (amount, currency, rate = usdRate()) => (amount == null ? null : currency !== 'USD' ? amount : rate ? Math.round((amount * rate) / 100) : null);
+  // one piece with this print, in SYP (null if no cost or no dollar rate)
+  const pieceCost = (p, printType = 'none') => {
+    if (p.cost == null) return null;
+    const extra = printType === 'front' ? p.print_front_cost : printType === 'front_back' ? p.print_front_back_cost : 0;
+    return toSyp(p.cost + (extra || 0), p.cost_currency);
+  };
+  const signed = (n) => (n < 0 ? '−' : '') + fmt(Math.abs(n));
+  const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
+  const dayStr = (d = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+  const EXPENSE_CATS = {
+    ads: ['Instagram ads', '📣'], delivery: ['Delivery', '🛵'], packaging: ['Packaging & bags', '🛍️'], printing: ['Printing', '🖨️'],
+    supplies: ['Supplies', '🧵'], rent: ['Rent & bills', '🏠'], salaries: ['Salaries & help', '🤝'], other: ['Other', '•'],
+  };
   const PRINT = {
     none: { en: 'No print', ar: 'بدون طباعة' },
     front: { en: 'Front print', ar: 'طباعة أمامية' },
@@ -88,11 +113,12 @@
     chevron: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>',
     check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m8 12 3 3 5-6"/></svg>',
     store: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l1.5-5h15L21 9"/><path d="M3 9h18v2a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0z"/><path d="M5 13v8h14v-8M10 21v-5h4v5"/></svg>',
+    chart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 6-6"/><path d="M16 8h4v4"/></svg>',
     tag: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/></svg>',
   };
 
   // ---------- state ----------
-  const S = { me: null, data: null, view: 'stock', pid: null, sales: [], salesQ: '', salesStatus: 'all', pdfCache: new Map(), clients: null, clientsQ: '', clientsFilter: 'all' };
+  const S = { me: null, data: null, view: 'stock', pid: null, sales: [], salesQ: '', salesStatus: 'all', pdfCache: new Map(), clients: null, clientsQ: '', clientsFilter: 'all', users: [], fin: null, finRange: 'month', finFrom: '', finTo: '' };
 
   async function api(path, opts = {}) {
     let res;
@@ -297,6 +323,7 @@
         <button class="tab ${S.view === 'sales' ? 'active' : ''}" data-view="sales">${icon.receipt}<span class="lbl">Sales</span></button>
         <button class="tab ${S.view === 'clients' ? 'active' : ''}" data-view="clients">${icon.users}<span class="lbl">Clients</span></button>
         <button class="tab ${S.view === 'wholesale' ? 'active' : ''}" data-view="wholesale" aria-label="Wholesale">${icon.store}<span class="lbl">Wholesale</span>${S.data.stats.ws_pending ? `<span class="badge">${S.data.stats.ws_pending}</span>` : ''}</button>
+        <button class="tab ${S.view === 'finance' ? 'active' : ''}" data-view="finance">${icon.chart}<span class="lbl">Finance</span></button>
       </nav>`;
     $$('[data-view]').forEach((b) => (b.onclick = () => {
       if (S.view !== b.dataset.view) { S.enter = true; window.scrollTo(0, 0); }
@@ -306,7 +333,7 @@
     $('#btn-todo').onclick = () => { if (S.view !== 'todo') { S.enter = true; window.scrollTo(0, 0); S.todo = null; } S.view = 'todo'; renderShell(); };
     $('#btn-settings').onclick = openSettings;
     $('#btn-logout').onclick = async () => { await api('/api/logout', { body: {} }).catch(() => {}); S.me = null; renderLogin(); };
-    if (S.view === 'stock') renderStock(); else if (S.view === 'clients') renderClients(); else if (S.view === 'wholesale') renderWholesale(); else if (S.view === 'todo') renderTodo(); else renderSales();
+    if (S.view === 'stock') renderStock(); else if (S.view === 'clients') renderClients(); else if (S.view === 'wholesale') renderWholesale(); else if (S.view === 'todo') renderTodo(); else if (S.view === 'finance') renderFinance(); else renderSales();
     if (S.enter) { S.enter = false; $('#view').classList.add('enter'); countUp($('#view')); }
   }
 
@@ -379,6 +406,8 @@
         <div class="ph-main">
           <div class="ph-name">${esc(p.name)}${p.name_ar ? ` <span class="ar">${esc(p.name_ar)}</span>` : ''}</div>
           <div class="ph-meta"><span class="num">${money(p.price)}</span> · ${p.printable ? `print +${fmt(p.print_front)} / +${fmt(p.print_front_back)}` : 'no printing'} · <span class="num">${total}</span> pcs</div>
+          <div class="ph-meta">${p.cost == null ? '<button class="link-btn sm" data-edit-product>Add your cost to see profit</button>'
+            : `Cost <span class="num">${inCur(p.cost, p.cost_currency)}</span>${pieceCost(p) != null ? ` · you make <b class="num ${p.price - pieceCost(p) < 0 ? 'neg' : 'pos'}">${signed(p.price - pieceCost(p))}</b> a piece` : ' · <span class="warn-text">set the $ rate in Finance</span>'}`}</div>
         </div>
         <button class="btn sm" data-edit-product>${icon.edit}Edit</button>
       </div>
@@ -487,10 +516,14 @@
     const p = pid ? productById(pid) : null;
     const E = p ? {
       name: p.name, name_ar: p.name_ar, price: p.price, printable: !!p.printable, print_front: p.print_front, print_front_back: p.print_front_back,
+      cost_currency: p.cost_currency || 'SYP', cost: fromMinor(p.cost, p.cost_currency),
+      print_front_cost: p.print_front_cost ? fromMinor(p.print_front_cost, p.cost_currency) : '',
+      print_front_back_cost: p.print_front_back_cost ? fromMinor(p.print_front_back_cost, p.cost_currency) : '',
       colors: colorsOf(pid).map((c) => ({ id: c.id, name: c.name, name_ar: c.name_ar, hex: c.hex })),
       sizes: sizesOf(pid).map((s) => ({ id: s.id, name: s.name })),
       wholesale_price: p.wholesale_price || '', wholesale_min: p.wholesale_min || 1,
-    } : { name: '', name_ar: '', price: '', printable: true, print_front: 30000, print_front_back: 50000, wholesale_price: '', wholesale_min: 1, colors: [], sizes: [] };
+    } : { name: '', name_ar: '', price: '', printable: true, print_front: 30000, print_front_back: 50000, wholesale_price: '', wholesale_min: 1,
+      cost_currency: 'SYP', cost: '', print_front_cost: '', print_front_back_cost: '', colors: [], sizes: [] };
 
     const sh = openSheet(`${sheetHead(p ? 'Edit product' : 'New product')}
       <div class="row stack-sm">
@@ -506,6 +539,20 @@
       <div class="row" data-print-row ${E.printable ? '' : 'hidden'}>
         <div class="field"><label>Front print +</label><input class="input num" type="number" min="0" inputmode="numeric" data-f="print_front" value="${esc(E.print_front)}" /></div>
         <div class="field"><label>Front + back +</label><input class="input num" type="number" min="0" inputmode="numeric" data-f="print_front_back" value="${esc(E.print_front_back)}" /></div>
+      </div>
+
+      <div class="ed-block cost-block">
+        <div class="ed-head"><span class="label">Your cost — what one piece costs you</span></div>
+        <div class="row" style="align-items:flex-end">
+          <div class="field"><label>Cost per piece</label><input class="input num" type="number" min="0" step="any" inputmode="decimal" data-f="cost" placeholder="Not set" value="${esc(E.cost)}" /></div>
+          <div class="field" style="flex:0 0 132px"><label>Paid in</label><div class="seg" data-costcur>
+            <button type="button" data-v="SYP" class="${E.cost_currency === 'SYP' ? 'on' : ''}">SYP</button><button type="button" data-v="USD" class="${E.cost_currency === 'USD' ? 'on' : ''}">USD $</button></div></div>
+        </div>
+        <div class="row" data-printcost-row ${E.printable ? '' : 'hidden'}>
+          <div class="field"><label>Front print costs you</label><input class="input num" type="number" min="0" step="any" inputmode="decimal" data-f="print_front_cost" placeholder="0" value="${esc(E.print_front_cost)}" /></div>
+          <div class="field"><label>Front + back costs you</label><input class="input num" type="number" min="0" step="any" inputmode="decimal" data-f="print_front_back_cost" placeholder="0" value="${esc(E.print_front_back_cost)}" /></div>
+        </div>
+        <div class="profit-hint" data-profit-hint></div>
       </div>
 
       <div class="ed-block">
@@ -531,9 +578,32 @@
     $$('[data-f]', sh).forEach((i) => {
       i.oninput = i.onchange = () => {
         E[i.dataset.f] = i.type === 'checkbox' ? i.checked : i.value;
-        if (i.dataset.f === 'printable') $('[data-print-row]', sh).hidden = !i.checked;
+        if (i.dataset.f === 'printable') { $('[data-print-row]', sh).hidden = !i.checked; $('[data-printcost-row]', sh).hidden = !i.checked; }
+        paintProfit();
       };
     });
+    $$('[data-costcur] button', sh).forEach((b) => (b.onclick = () => {
+      E.cost_currency = b.dataset.v;
+      $$('[data-costcur] button', sh).forEach((x) => x.classList.toggle('on', x === b));
+      paintProfit();
+    }));
+    // live "you make X per piece" under the cost
+    function paintProfit() {
+      const el = $('[data-profit-hint]', sh);
+      const c = E.cost_currency;
+      const cost = toMinor(E.cost, c);
+      if (cost == null) { el.innerHTML = '<span class="muted">Add the cost and Finance can show your profit. You can leave it empty for now.</span>'; return; }
+      const fake = { cost, cost_currency: c, print_front_cost: toMinor(E.print_front_cost, c) || 0, print_front_back_cost: toMinor(E.print_front_back_cost, c) || 0 };
+      const each = pieceCost(fake);
+      if (each == null) { el.innerHTML = '<span class="warn-text">Set the dollar rate (Finance → $ rate) to see the profit in SYP.</span>'; return; }
+      const price = Number(E.price) || 0;
+      const line = (label, sell, costSyp) => {
+        const prof = sell - costSyp;
+        return `<div class="ph-line"><span>${label}</span><span class="num">${fmt(sell)} − ${fmt(costSyp)} = <b class="${prof < 0 ? 'neg' : 'pos'}">${signed(prof)}</b>${sell > 0 ? ` <small>(${pct(prof / sell)})</small>` : ''}</span></div>`;
+      };
+      el.innerHTML = `<div class="label" style="margin-bottom:6px">You make per piece (${esc(cur())})</div>${line('No print', price, each)}${E.printable ? line('Front print', price + (Number(E.print_front) || 0), pieceCost(fake, 'front')) + line('Front + back', price + (Number(E.print_front_back) || 0), pieceCost(fake, 'front_back')) : ''}${c === 'USD' ? `<div class="muted" style="font-size:12px;margin-top:4px">At today's rate $1 = ${fmt(usdRate())} ${esc(cur())}</div>` : ''}`;
+    }
+    paintProfit();
 
     function paintColors(focusLast = false) {
       $('[data-colors]', sh).innerHTML = E.colors.length ? E.colors.map((c, i) => `
@@ -596,8 +666,11 @@
           if (!ok) return;
         }
       }
+      if (String(E.cost).trim() !== '' && (toMinor(E.cost, E.cost_currency) == null || Number(E.cost) < 0)) { $('[data-f="cost"]', sh).focus(); return toast('err', 'The cost must be a number'); }
       const body = { ...E, price: Number(E.price) || 0, print_front: Number(E.print_front) || 0, print_front_back: Number(E.print_front_back) || 0,
-        wholesale_price: Number(E.wholesale_price) || 0, wholesale_min: Math.max(1, Number(E.wholesale_min) || 1) };
+        wholesale_price: Number(E.wholesale_price) || 0, wholesale_min: Math.max(1, Number(E.wholesale_min) || 1),
+        cost: toMinor(E.cost, E.cost_currency), print_front_cost: Math.max(0, toMinor(E.print_front_cost, E.cost_currency) || 0),
+        print_front_back_cost: Math.max(0, toMinor(E.print_front_back_cost, E.cost_currency) || 0) };
       e.target.disabled = true;
       try {
         const r = p ? await api(`/api/products/${pid}`, { method: 'PUT', body }) : await api('/api/products', { body });
@@ -628,6 +701,7 @@
   function openRestock(pid, opening = false) {
     pid = pid || currentPid();
     if (!pid) return toast('err', 'Add a product first');
+    const rc = { cur: productById(pid).cost_currency || 'SYP' };
     const render = () => {
       const p = productById(pid), colors = colorsOf(pid), sizes = sizesOf(pid);
       return `${sheetHead(opening ? 'Opening stock' : 'Restock')}
@@ -637,6 +711,18 @@
           <thead><tr><th></th>${colors.map((c) => `<th><i class="sw" style="background:${esc(c.hex)}"></i>${esc(shortName(c.name))}</th>`).join('')}</tr></thead>
           <tbody>${sizes.map((s) => `<tr><th>${esc(s.name === 'ONE SIZE' ? '1SZ' : s.name)}</th>${colors.map((c) => `<td><input type="number" min="0" inputmode="numeric" placeholder="·" data-c="${c.id}" data-s="${s.id}"></td>`).join('')}</tr>`).join('')}</tbody>
         </table></div>
+        <div class="ed-block cost-block" style="margin-top:14px">
+          <div class="ed-head"><span class="label">Cost per piece of this batch (optional)</span></div>
+          <div class="row" style="align-items:flex-end">
+            <div class="field"><label>Cost per piece</label><input class="input num" type="number" min="0" step="any" inputmode="decimal" data-rcost
+              placeholder="${p.cost != null ? 'Same as before: ' + esc(inCur(p.cost, p.cost_currency)) : 'Not set'}" /></div>
+            <div class="field" style="flex:0 0 132px"><label>Paid in</label><div class="seg" data-rcur>
+              <button type="button" data-v="SYP" class="${rc.cur === 'SYP' ? 'on' : ''}">SYP</button><button type="button" data-v="USD" class="${rc.cur === 'USD' ? 'on' : ''}">USD $</button></div></div>
+          </div>
+          <div class="field" data-rrate-row ${rc.cur === 'USD' ? '' : 'hidden'}><label>Dollar rate for this batch ($1 = ? ${esc(cur())})</label>
+            <input class="input num" type="number" min="1" inputmode="numeric" data-rrate value="${usdRate() || ''}" placeholder="e.g. 13000" /></div>
+          <label class="switch"><span>Save as ${esc(p.name)}'s cost for new sales</span><input type="checkbox" data-rupdate checked /></label>
+        </div>
         <div class="field" style="margin-top:14px"><label>Note (optional)</label><input class="input" data-note placeholder="${opening ? 'Opening stock' : 'e.g. new batch from supplier'}" /></div>
         <button class="btn primary block" data-save>Add to stock</button>` : `<div class="empty"><b>No colors or sizes yet</b>Edit the product first.</div>`}
         ${opening ? '<button class="btn ghost block" data-close style="margin-top:10px">Skip for now</button>' : ''}`;
@@ -644,14 +730,27 @@
     const sh = openSheet(render(), { wide: true });
     const wire = () => {
       $$('[data-close]', sh).forEach((b) => (b.onclick = () => closeSheet()));
-      $$('[data-rp]', sh).forEach((b) => (b.onclick = () => { pid = +b.dataset.rp; sh.innerHTML = '<div class="sheet-grip"></div>' + render(); wire(); }));
+      $$('[data-rp]', sh).forEach((b) => (b.onclick = () => { pid = +b.dataset.rp; rc.cur = productById(pid).cost_currency || 'SYP'; sh.innerHTML = '<div class="sheet-grip"></div>' + render(); wire(); }));
+      $$('[data-rcur] button', sh).forEach((b) => (b.onclick = () => {
+        rc.cur = b.dataset.v;
+        $$('[data-rcur] button', sh).forEach((x) => x.classList.toggle('on', x === b));
+        $('[data-rrate-row]', sh).hidden = rc.cur !== 'USD';
+      }));
       const save = $('[data-save]', sh);
       if (!save) return;
       save.onclick = () => busy(save, async () => {
         const items = $$('input[data-c]', sh).filter((i) => Math.round(Number(i.value)) > 0).map((i) => ({ color_id: +i.dataset.c, size_id: +i.dataset.s, qty: Math.round(Number(i.value)) }));
         if (!items.length) return toast('err', 'Nothing to add', 'Type a number in at least one box');
+        const rawCost = $('[data-rcost]', sh).value.trim();
+        const costAmount = toMinor(rawCost, rc.cur);
+        if (rawCost && (costAmount == null || costAmount < 0)) { $('[data-rcost]', sh).focus(); return toast('err', 'The cost must be a number'); }
+        const rate = Math.round(Number($('[data-rrate]', sh).value));
+        if (costAmount != null && rc.cur === 'USD' && !(rate > 0)) { $('[data-rrate]', sh).focus(); return toast('err', 'Type the dollar rate', 'How many SYP for $1 when you bought this batch'); }
         try {
-          const r = await api('/api/restock', { body: { items, note: $('[data-note]', sh).value || (opening ? 'Opening stock' : '') } });
+          const r = await api('/api/restock', { body: {
+            items, note: $('[data-note]', sh).value || (opening ? 'Opening stock' : ''),
+            cost_amount: costAmount, cost_currency: rc.cur, usd_rate: rc.cur === 'USD' ? rate : null, update_product: $('[data-rupdate]', sh).checked,
+          } });
           S.data = r.state; S.pid = pid; closeSheet();
           const total = items.reduce((t, i) => t + i.qty, 0);
           const keys = items.map((i) => `${i.color_id}:${i.size_id}`);
@@ -1069,7 +1168,7 @@
   }
 
   async function openSaleDetail(id) {
-    let { sale } = await api(`/api/sales/${id}`);
+    let { sale, profit } = await api(`/api/sales/${id}`);
     const sh = openSheet(`${sheetHead(invNo(sale.id))}<div data-body></div>`);
     const paint = () => {
       const cancelled = !!sale.cancelled_at;
@@ -1093,6 +1192,11 @@
           ${sale.gift_wrap ? `<div class="line"><span>Gift wrap</span><span class="num">+${fmt(sale.gift_wrap)}</span></div>` : ''}
           <div class="grand"><span>Total</span><b class="num" ${cancelled ? 'style="text-decoration:line-through;color:var(--muted)"' : ''}>${fmt(sale.total)} <small style="font-size:14px;font-family:var(--ui)">${esc(cur())}</small></b></div>
         </div>
+        ${profit && !cancelled ? `<div class="sale-profit">
+          ${profit.missing_pieces && !profit.cost ? '<span class="muted">Profit unknown: set the product cost to see it</span>'
+            : `<span>Cost ${fmt(profit.cost)} · <b class="${profit.profit < 0 ? 'neg' : 'pos'}">Profit ${signed(profit.profit)}</b> ${esc(cur())}</span>
+              ${profit.estimated ? "<small class='muted'>estimated from today's cost</small>" : ''}${profit.missing_pieces ? `<small class="warn-text">${profit.missing_pieces} pc without a cost</small>` : ''}`}
+          <small class="muted">Only you see this, never the client</small></div>` : ''}
         ${cancelled ? `<p class="muted" style="font-size:13px">Cancelled ${dateFmt(sale.cancelled_at)} by ${esc(sale.cancelled_by)} — the pieces went back to stock.</p>
         <button class="btn block" data-restore-sale>${icon.undo}Undo cancel — bring this sale back</button>
         <button class="btn danger block" data-delete-sale style="margin-top:10px">${icon.trash}Delete forever</button>` : `
@@ -2451,6 +2555,275 @@
     });
   }
 
+  // ---------- FINANCE ----------
+  const FIN_RANGES = [['today', 'Today'], ['7d', '7 days'], ['month', 'This month'], ['last_month', 'Last month'], ['year', 'This year'], ['custom', 'Pick dates']];
+  function finDates() {
+    const today = dayStr();
+    const ago = (n) => dayStr(new Date(Date.now() - n * 864e5));
+    const [y, m] = today.split('-').map(Number);
+    switch (S.finRange) {
+      case 'today': return [today, today];
+      case '7d': return [ago(6), today];
+      case 'last_month': {
+        const py = m === 1 ? y - 1 : y, pm = m === 1 ? 12 : m - 1;
+        const last = new Date(Date.UTC(py, pm, 0)).getUTCDate();
+        return [`${py}-${String(pm).padStart(2, '0')}-01`, `${py}-${String(pm).padStart(2, '0')}-${last}`];
+      }
+      case 'year': return [`${y}-01-01`, today];
+      case 'custom': return [S.finFrom || today.slice(0, 8) + '01', S.finTo || today];
+      default: return [today.slice(0, 8) + '01', today];
+    }
+  }
+  async function reloadFinance() {
+    const [from, to] = finDates();
+    const r = await api(`/api/finance?from=${from}&to=${to}`);
+    S.fin = r;
+    if (S.view === 'finance') paintFinance();
+  }
+
+  function renderFinance() {
+    const [from, to] = finDates();
+    $('#view').innerHTML = `
+      <div class="section-head" style="margin-top:4px">
+        <div class="section-title">Finance</div>
+        <div class="section-actions">
+          <button class="btn sm" id="fin-rate">${usdRate() ? `$1 = ${fmt(usdRate())}` : 'Set $ rate'}</button>
+          <a class="btn sm" id="fin-export" href="/api/export/finance.csv?from=${from}&to=${to}" download>${icon.csv}Export</a>
+        </div>
+      </div>
+      <div class="fin-range">
+        <div class="chips">${FIN_RANGES.map(([k, l]) => `<button class="chip ${S.finRange === k ? 'on' : ''}" data-fr="${k}">${l}</button>`).join('')}</div>
+        ${S.finRange === 'custom' ? `<div class="row fin-dates">
+          <div class="field"><label>From</label><input class="input" type="date" id="fin-from" value="${from}" max="${dayStr()}" /></div>
+          <div class="field"><label>To</label><input class="input" type="date" id="fin-to" value="${to}" max="${dayStr()}" /></div></div>` : ''}
+      </div>
+      <div id="fin-body">${S.fin && S.fin.from === from && S.fin.to === to ? '' : '<div class="skel"></div>'.repeat(4)}</div>`;
+    $$('[data-fr]').forEach((b) => (b.onclick = () => { S.finRange = b.dataset.fr; renderFinance(); }));
+    const f1 = $('#fin-from'), f2 = $('#fin-to');
+    if (f1) f1.onchange = f2.onchange = () => {
+      if (f1.value && f2.value && f1.value > f2.value) return toast('err', 'The start date is after the end date');
+      S.finFrom = f1.value; S.finTo = f2.value; renderFinance();
+    };
+    $('#fin-rate').onclick = openRateEditor;
+    if (S.fin && S.fin.from === from && S.fin.to === to) paintFinance();
+    reloadFinance().catch((e) => toast('err', e.message));
+  }
+
+  function paintFinance() {
+    const el = $('#fin-body');
+    const f = S.fin;
+    if (!el || !f) return;
+    const c = esc(cur());
+    const warns = [];
+    if (!f.usd_rate && S.data.products.some((p) => !p.archived && p.cost_currency === 'USD' && p.cost != null)) {
+      warns.push(`<div class="fin-warn">Some costs are in dollars but there's no dollar rate yet. <button class="link-btn" data-setrate>Set the rate</button></div>`);
+    }
+    const noCost = products().filter((p) => p.cost == null);
+    if (noCost.length) {
+      warns.push(`<div class="fin-warn">${noCost.map((p) => `<b>${esc(p.name)}</b>`).join(', ')} ${noCost.length === 1 ? 'has' : 'have'} no cost yet, so ${noCost.length === 1 ? 'its' : 'their'} profit can't be counted.
+        ${noCost.map((p) => `<button class="link-btn" data-setcost="${p.id}">Add ${esc(p.name)} cost</button>`).join(' ')}</div>`);
+    }
+    if (f.own_print_cost_missing) warns.push(`<div class="fin-warn">Wholesalers' own pieces were printed, but you haven't said what that print costs you. <button class="link-btn" data-setrate>Set print costs</button></div>`);
+    if (f.missing_cost_pieces) warns.push(`<div class="fin-warn soft">${f.missing_cost_pieces} piece${f.missing_cost_pieces === 1 ? '' : 's'} sold in this period ${f.missing_cost_pieces === 1 ? 'has' : 'have'} no cost, so ${fmt(f.revenue - f.costed_revenue)} ${c} of sales is left out of the profit.</div>`);
+    if (f.cogs_estimated) warns.push(`<div class="fin-warn soft">${fmt(f.cogs_estimated)} ${c} of the cost is <b>estimated</b> from today's cost: wholesale orders, and sales made before costs were saved.</div>`);
+
+    const maxProfit = Math.max(1, ...f.by_product.map((p) => Math.abs(p.profit)));
+    const maxCat = Math.max(1, ...f.expenses_by_category.map((x) => x.amount));
+    const userName = (u) => (u === 'shop' ? 'Shop cash' : u);
+
+    el.innerHTML = `
+      ${warns.join('')}
+      <section class="kpis fin-kpis">
+        <div class="kpi ${f.net_profit < 0 ? 'neg' : 'accent'}"><div class="kpi-label">Net profit</div><div class="kpi-value num">${f.net_profit < 0 ? '−' : ''}<span data-count="${Math.abs(f.net_profit)}">${fmt(Math.abs(f.net_profit))}</span><small>${c}</small></div><div class="kpi-foot">after costs and expenses</div></div>
+        <div class="kpi"><div class="kpi-label">Money in</div><div class="kpi-value num"><span data-count="${f.revenue}">${fmt(f.revenue)}</span><small>${c}</small></div><div class="kpi-foot">${f.sales_count} sale${f.sales_count === 1 ? '' : 's'}${f.ws_orders_count ? ` · ${f.ws_orders_count} wholesale` : ''} · ${f.pieces} pcs</div></div>
+        <div class="kpi"><div class="kpi-label">Gross profit</div><div class="kpi-value num">${f.gross_profit < 0 ? '−' : ''}<span data-count="${Math.abs(f.gross_profit)}">${fmt(Math.abs(f.gross_profit))}</span><small>${c}</small></div><div class="kpi-foot">margin ${pct(f.margin)}</div></div>
+        <div class="kpi"><div class="kpi-label">Expenses</div><div class="kpi-value num"><span data-count="${f.expenses_total}">${fmt(f.expenses_total)}</span><small>${c}</small></div><div class="kpi-foot">${f.expenses.length} expense${f.expenses.length === 1 ? '' : 's'}</div></div>
+      </section>
+
+      <div class="fin-grid">
+        <div class="card">
+          <div class="label" style="margin-bottom:10px">How the profit adds up</div>
+          <div class="calc">
+            <div class="cl"><span>Money in${f.discounts ? ` (after ${fmt(f.discounts)} discounts)` : ''}</span><span class="num">${fmt(f.revenue)}</span></div>
+            ${f.wholesale_revenue ? `<div class="cl sub"><span>Shop sales</span><span class="num">${fmt(f.shop_revenue)}</span></div><div class="cl sub"><span>Wholesale orders</span><span class="num">${fmt(f.wholesale_revenue)}</span></div>` : ''}
+            ${f.gift_wrap ? `<div class="cl sub"><span>incl. gift wrapping</span><span class="num">${fmt(f.gift_wrap)}</span></div>` : ''}
+            ${f.revenue !== f.costed_revenue ? `<div class="cl sub"><span>Left out: no cost set</span><span class="num">−${fmt(f.revenue - f.costed_revenue)}</span></div>` : ''}
+            <div class="cl"><span>Cost of the pieces sold</span><span class="num">−${fmt(f.cogs)}</span></div>
+            <div class="cl total"><span>Gross profit</span><span class="num ${f.gross_profit < 0 ? 'neg' : ''}">${signed(f.gross_profit)}</span></div>
+            <div class="cl"><span>Expenses</span><span class="num">−${fmt(f.expenses_total)}</span></div>
+            <div class="cl grand"><span>Net profit</span><span class="num ${f.net_profit < 0 ? 'neg' : 'pos'}">${signed(f.net_profit)} <small>${c}</small></span></div>
+          </div>
+          ${f.unpaid_in_range ? `<p class="muted" style="font-size:12px;margin:10px 0 0">${fmt(f.unpaid_in_range)} ${c} of these sales is not paid yet.</p>` : ''}
+        </div>
+
+        <div class="card">
+          <div class="label" style="margin-bottom:10px">Profit by product</div>
+          ${f.by_product.length ? f.by_product.map((p) => `<div class="fp">
+            <div class="fp-top"><b>${esc(p.name)}</b><span class="num ${p.profit < 0 ? 'neg' : 'pos'}">${p.missing_pieces && !p.cost ? '<span class="muted">no cost</span>' : signed(p.profit)}</span></div>
+            <div class="fp-bar"><i class="${p.profit < 0 ? 'neg' : ''}" style="width:${p.missing_pieces && !p.cost ? 0 : Math.round((Math.abs(p.profit) / maxProfit) * 100)}%"></i></div>
+            <div class="fp-sub">${p.pieces} pcs · ${fmt(p.revenue)} in · cost ${fmt(p.cost)}${p.costed_revenue ? ` · ${pct(p.profit / p.costed_revenue)}` : ''}${p.wholesale ? ` · ${fmt(p.wholesale)} wholesale` : ''}${p.estimated ? ' · estimated' : ''}${p.missing_pieces ? ` · ${p.missing_pieces} pc no cost` : ''}</div>
+          </div>`).join('') : '<p class="muted" style="margin:0">No sales in this period.</p>'}
+        </div>
+      </div>
+
+      <div class="section-head">
+        <div class="section-title">Expenses</div>
+        <div class="section-actions"><button class="btn sm primary" id="exp-add">${icon.plus}Add expense</button></div>
+      </div>
+      ${f.expenses.length ? `
+        <div class="fin-grid">
+          <div class="card">
+            <div class="label" style="margin-bottom:10px">Where the money went</div>
+            ${f.expenses_by_category.map((x) => `<div class="fp">
+              <div class="fp-top"><span>${EXPENSE_CATS[x.category]?.[1] || '•'} ${esc(EXPENSE_CATS[x.category]?.[0] || x.category)}</span><span class="num">${fmt(x.amount)}</span></div>
+              <div class="fp-bar"><i class="exp" style="width:${Math.round((x.amount / maxCat) * 100)}%"></i></div></div>`).join('')}
+            <div class="who-paid">${f.expenses_by_person.map((x) => `<span class="alert-chip">${esc(userName(x.who))} paid <b class="num">${fmt(x.amount)}</b></span>`).join('')}</div>
+          </div>
+          <div class="card exp-list">
+            ${f.expenses.map((e) => `<button class="exp-row" data-exp="${e.id}">
+              <span class="exp-ic">${EXPENSE_CATS[e.category]?.[1] || '•'}</span>
+              <span class="exp-main"><b>${esc(e.note || EXPENSE_CATS[e.category]?.[0] || e.category)}</b><small>${dateOnly(e.spent_on + 'T12:00:00')} · ${esc(EXPENSE_CATS[e.category]?.[0] || e.category)} · ${esc(userName(e.paid_by))}</small></span>
+              <span class="exp-amt num">${fmt(e.amount_syp)}${e.currency === 'USD' ? `<small>${usd(e.amount)}</small>` : ''}</span>
+            </button>`).join('')}
+          </div>
+        </div>` : `<div class="empty"><b>No expenses in this period</b>Add ads, delivery, packaging, printing… so the net profit is real.<br><small>Buying the pieces is not an expense here: put that cost on the product or the restock.</small></div>`}
+
+      <div class="section-head"><div class="section-title">Money tied up</div></div>
+      <div class="fin-grid">
+        <div class="card">
+          <div class="label" style="margin-bottom:10px">On the shelf now · ${fmt(f.stock.pieces)} pcs</div>
+          <div class="calc">
+            <div class="cl"><span>What it cost you</span><span class="num">${fmt(f.stock.cost)}</span></div>
+            <div class="cl"><span>If you sell it all at full price</span><span class="num">${fmt(f.stock.retail)}</span></div>
+            <div class="cl total"><span>Profit waiting on the shelf</span><span class="num pos">${f.stock.missing_pieces ? '—' : signed(f.stock.retail - f.stock.cost)}</span></div>
+          </div>
+          ${f.stock.missing_pieces ? `<p class="muted" style="font-size:12px;margin:10px 0 0">${f.stock.missing_pieces} pcs have no cost yet, so they aren't in "what it cost you".</p>` : ''}
+        </div>
+        <div class="card">
+          <div class="label" style="margin-bottom:10px">Owed to you</div>
+          <div class="kpi-value num ${f.owed.amount + f.owed.ws_amount ? 'warn-text' : ''}" style="margin:0">${fmt(f.owed.amount + f.owed.ws_amount)} <small>${c}</small></div>
+          <div class="kpi-foot">${f.owed.count} shop sale${f.owed.count === 1 ? '' : 's'} (${fmt(f.owed.amount)})${f.owed.ws_count ? ` · ${f.owed.ws_count} wholesale order${f.owed.ws_count === 1 ? '' : 's'} (${fmt(f.owed.ws_amount)})` : ''} · all time</div>
+          <div class="row" style="margin-top:12px;flex-wrap:wrap">
+            ${f.owed.count ? '<button class="btn sm" id="fin-owed" style="flex:0 0 auto">Clients who owe</button>' : ''}
+            ${f.owed.ws_count ? '<button class="btn sm" id="fin-ws-owed" style="flex:0 0 auto">Wholesale not paid</button>' : ''}
+          </div>
+        </div>
+      </div>
+
+      <div class="fin-grid">
+        <div class="card">
+          <div class="label" style="margin-bottom:10px">Best sellers this period</div>
+          ${f.top_items.length ? f.top_items.map((x, i) => `<div class="mv"><span class="rank">${i + 1}</span><i class="sw" style="background:${esc(x.hex)}"></i><div class="what">${esc(x.product)} ${esc(x.color)} ${esc(x.size)}</div><div class="d num plus">${x.n}</div></div>`).join('') : '<p class="muted" style="margin:0">No sales in this period.</p>'}
+        </div>
+        <div class="card">
+          <div class="label" style="margin-bottom:10px">Not selling (no sale in 30 days)</div>
+          ${f.slow_stock.length ? f.slow_stock.map((x) => `<div class="mv"><i class="sw" style="background:${esc(x.hex)}"></i><div class="what">${esc(x.product)} ${esc(x.color)} ${esc(x.size)}<small>${x.last_sold ? 'last sold ' + dateOnly(x.last_sold) : 'never sold'}</small></div><div class="d num">${x.qty}</div></div>`).join('') : '<p class="muted" style="margin:0">Everything in stock sold at least once in the last 30 days. 🔥</p>'}
+        </div>
+      </div>`;
+
+    countUp(el);
+    $('#exp-add').onclick = () => openExpenseEditor();
+    $$('[data-exp]', el).forEach((b) => (b.onclick = () => openExpenseEditor(f.expenses.find((e) => e.id === +b.dataset.exp))));
+    $$('[data-setrate]', el).forEach((b) => (b.onclick = openRateEditor));
+    $$('[data-setcost]', el).forEach((b) => (b.onclick = () => openProductEditor(+b.dataset.setcost)));
+    const owed = $('#fin-owed');
+    if (owed) owed.onclick = () => { S.salesStatus = 'unpaid'; S.salesQ = ''; S.view = 'sales'; S.enter = true; window.scrollTo(0, 0); renderShell(); };
+    const wsOwed = $('#fin-ws-owed');
+    if (wsOwed) wsOwed.onclick = () => { S.view = 'wholesale'; S.enter = true; window.scrollTo(0, 0); renderShell(); };
+  }
+
+  function openRateEditor() {
+    const st = S.data.settings;
+    const sh = openSheet(`${sheetHead('Rate & print costs')}
+      <p class="muted" style="margin:-4px 0 14px;font-size:14px">How many ${esc(cur())} for $1 today. New sales and dollar costs use it. Old sales keep the rate they were made with.</p>
+      <div class="field"><label>$1 = ? ${esc(cur())}</label><input class="input num" type="number" min="1" inputmode="numeric" data-rate value="${usdRate() || ''}" placeholder="e.g. 13000" /></div>
+      <div class="label" style="margin:6px 0 8px">Printing on a wholesaler's own piece costs you (${esc(cur())})</div>
+      <div class="row">
+        <div class="field"><label>Front</label><input class="input num" type="number" min="0" inputmode="numeric" data-own="own_print_cost_front" value="${Number(st.own_print_cost_front) || ''}" placeholder="Not set" /></div>
+        <div class="field"><label>Front + back</label><input class="input num" type="number" min="0" inputmode="numeric" data-own="own_print_cost_front_back" value="${Number(st.own_print_cost_front_back) || ''}" placeholder="Not set" /></div>
+      </div>
+      <button class="btn primary block" data-save>Save</button>`);
+    const inp = $('[data-rate]', sh);
+    $('[data-save]', sh).onclick = (e) => busy(e.currentTarget, async () => {
+      const v = Math.round(Number(inp.value));
+      if (inp.value.trim() && !(v > 0)) { inp.focus(); return toast('err', 'Type the rate', 'A whole number, like 13000'); }
+      const body = { usd_rate: v > 0 ? v : 0 };
+      $$('[data-own]', sh).forEach((i) => { body[i.dataset.own] = Math.max(0, Math.round(Number(i.value) || 0)); });
+      try {
+        const r = await api('/api/settings', { method: 'PUT', body });
+        S.data = r.state; closeSheet(); refreshView(); toast('ok', 'Saved', v > 0 ? `$1 = ${fmt(v)} ${cur()}` : '');
+      } catch (err) { toast('err', err.message); }
+    });
+  }
+
+  function openExpenseEditor(ex = null) {
+    const E = ex ? { category: ex.category, currency: ex.currency, amount: fromMinor(ex.amount, ex.currency), usd_rate: ex.usd_rate || usdRate() || '', spent_on: ex.spent_on, paid_by: ex.paid_by, note: ex.note }
+      : { category: '', currency: 'SYP', amount: '', usd_rate: usdRate() || '', spent_on: dayStr(), paid_by: S.me, note: '' };
+    const payers = [...new Set([...S.users, S.me].filter(Boolean)), 'shop'];
+    const sh = openSheet(`${sheetHead(ex ? 'Edit expense' : 'New expense')}
+      <div class="label" style="margin-bottom:8px">What was it for?</div>
+      <div class="chips" data-cats style="margin-bottom:14px">${Object.entries(EXPENSE_CATS).map(([k, [l, ic]]) => `<button type="button" class="chip ${E.category === k ? 'on' : ''}" data-cat="${k}">${ic} ${l}</button>`).join('')}</div>
+      <div class="row" style="align-items:flex-end">
+        <div class="field"><label>Amount</label><input class="input num" type="number" min="0" step="any" inputmode="decimal" data-amount value="${esc(E.amount)}" placeholder="0" /></div>
+        <div class="field" style="flex:0 0 132px"><label>Paid in</label><div class="seg" data-ecur>
+          <button type="button" data-v="SYP" class="${E.currency === 'SYP' ? 'on' : ''}">SYP</button><button type="button" data-v="USD" class="${E.currency === 'USD' ? 'on' : ''}">USD $</button></div></div>
+      </div>
+      <div class="field" data-erate-row ${E.currency === 'USD' ? '' : 'hidden'}><label>Dollar rate that day ($1 = ? ${esc(cur())})</label>
+        <input class="input num" type="number" min="1" inputmode="numeric" data-erate value="${esc(E.usd_rate)}" placeholder="e.g. 13000" /><div class="hint" data-esyp></div></div>
+      <div class="row stack-sm">
+        <div class="field"><label>Date</label><input class="input" type="date" data-day value="${esc(E.spent_on)}" max="${dayStr()}" /></div>
+        <div class="field"><label>Who paid?</label><div class="chips" data-payers>${payers.map((u) => `<button type="button" class="chip ${E.paid_by === u ? 'on' : ''}" data-payer="${esc(u)}">${u === 'shop' ? 'Shop cash' : esc(u)}</button>`).join('')}</div></div>
+      </div>
+      <div class="field"><label>Note</label><input class="input" data-enote value="${esc(E.note)}" placeholder="e.g. Story ad for the new hoodies" maxlength="200" /></div>
+      <button class="btn primary block" data-save>${ex ? 'Save changes' : 'Add expense'}</button>
+      ${ex ? '<button class="btn danger block" data-del style="margin-top:10px">Delete expense</button>' : ''}`);
+
+    const paintSyp = () => {
+      const h = $('[data-esyp]', sh);
+      const a = toMinor($('[data-amount]', sh).value, 'USD'), r = Number($('[data-erate]', sh).value);
+      h.textContent = a && r > 0 ? `= ${money(Math.round((a * r) / 100))}` : '';
+    };
+    $$('[data-cat]', sh).forEach((b) => (b.onclick = () => { E.category = b.dataset.cat; $$('[data-cat]', sh).forEach((x) => x.classList.toggle('on', x === b)); }));
+    $$('[data-payer]', sh).forEach((b) => (b.onclick = () => { E.paid_by = b.dataset.payer; $$('[data-payer]', sh).forEach((x) => x.classList.toggle('on', x === b)); }));
+    $$('[data-ecur] button', sh).forEach((b) => (b.onclick = () => {
+      E.currency = b.dataset.v;
+      $$('[data-ecur] button', sh).forEach((x) => x.classList.toggle('on', x === b));
+      $('[data-erate-row]', sh).hidden = E.currency !== 'USD';
+      paintSyp();
+    }));
+    $('[data-amount]', sh).oninput = paintSyp;
+    $('[data-erate]', sh).oninput = paintSyp;
+    paintSyp();
+
+    $('[data-save]', sh).onclick = (e) => busy(e.currentTarget, async () => {
+      if (!E.category) return toast('err', 'Pick what it was for');
+      const amount = toMinor($('[data-amount]', sh).value, E.currency);
+      if (!(amount > 0)) { $('[data-amount]', sh).focus(); return toast('err', 'Type the amount'); }
+      const rate = Math.round(Number($('[data-erate]', sh).value));
+      if (E.currency === 'USD' && !(rate > 0)) { $('[data-erate]', sh).focus(); return toast('err', 'Type the dollar rate'); }
+      const body = { category: E.category, amount, currency: E.currency, usd_rate: E.currency === 'USD' ? rate : null,
+        spent_on: $('[data-day]', sh).value || dayStr(), paid_by: E.paid_by, note: $('[data-enote]', sh).value };
+      try {
+        if (ex) await api(`/api/expenses/${ex.id}`, { method: 'PUT', body });
+        else { const r = await api('/api/expenses', { body }); S.data = r.state; }
+        closeSheet();
+        toast('ok', ex ? 'Expense saved' : 'Expense added', `${EXPENSE_CATS[E.category][0]} · ${inCur(amount, E.currency)}`);
+        if (S.view === 'finance') { renderShell(); } else await reloadFinance();
+      } catch (err) { toast('err', 'Could not save', err.message); }
+    });
+    const del = $('[data-del]', sh);
+    if (del) del.onclick = () => busy(del, async () => {
+      try {
+        await api(`/api/expenses/${ex.id}/delete`, { body: { deleted: true } });
+        closeSheet(); await reloadFinance();
+        undoable('Expense deleted', `${EXPENSE_CATS[ex.category]?.[0] || ex.category} · ${inCur(ex.amount, ex.currency)}`, async () => {
+          await api(`/api/expenses/${ex.id}/delete`, { body: { deleted: false } });
+          await reloadFinance(); toast('ok', 'Expense is back');
+        });
+      } catch (err) { toast('err', err.message); }
+    });
+  }
+
   // ---------- SETTINGS ----------
   function openSettings() {
     const st = S.data.settings;
@@ -2759,6 +3132,7 @@
       S.me = me.username;
       S.users = me.users;
       S.defaultPasswords = me.default_passwords;
+      S.users = me.users || [];
       S.data = await api('/api/state');
       // opened from a notification or a shared list link: /?view=todo
       const v = new URLSearchParams(location.search).get('view');
