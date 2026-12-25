@@ -11,6 +11,8 @@ const crypto = require('crypto');
 
 module.exports = function wholesale(ctx) {
   const { app, db, auth, HttpError, int, str, nowISO, liveLine, printPriceFor, cleanPrint, cleanInstagram, getSettings, RECEIPTS_DIR, loginGuard, fire, hooks } = ctx;
+  // payments live in server.js: an order can be paid in parts, and "not paid" counts only what is left
+  const { syncPaid, applyPaidChoice, paymentsOf, PAID_SQL } = ctx;
 
   db.exec(`
   CREATE TABLE IF NOT EXISTS wholesalers (
@@ -110,7 +112,7 @@ module.exports = function wholesale(ctx) {
   });
   const WS_STATS = `SELECT w.*, COUNT(o.id) orders,
       COALESCE(SUM(CASE WHEN o.status IN ('accepted','production','ready','delivered') THEN o.total ELSE 0 END), 0) spent,
-      COALESCE(SUM(CASE WHEN o.status IN ('accepted','production','ready','delivered') AND o.paid = 0 THEN o.total ELSE 0 END), 0) unpaid_amount,
+      COALESCE(SUM(CASE WHEN o.status IN ('accepted','production','ready','delivered') AND o.paid = 0 THEN o.total - ${PAID_SQL('ws_order', 'o.id')} ELSE 0 END), 0) unpaid_amount,
       COALESCE(SUM(CASE WHEN o.status = 'pending' THEN 1 ELSE 0 END), 0) pending,
       MAX(o.created_at) last_order_at
     FROM wholesalers w LEFT JOIN ws_orders o ON o.wholesaler_id = w.id`;
@@ -132,8 +134,13 @@ module.exports = function wholesale(ctx) {
     o.has_invoice = !!(o.invoice_token && fs.existsSync(path.join(RECEIPTS_DIR, `ws-${o.invoice_token}.pdf`)));
     o.invoice_stale = o.has_invoice && o.invoice_for !== o.updated_at;
     delete o.invoice_token;
+    o.payments = paymentsOf('ws_order', id);
+    o.paid_amount = o.payments.reduce((t, x) => t + x.amount, 0);
+    o.balance = o.total - o.paid_amount;
     if (forWholesaler) {
       delete o.admin_note; delete o.created_by; delete o.stock_taken; delete o.invoice_for;
+      // the wholesaler sees how much they paid and what is left, not who took the money
+      o.payments = o.payments.map((x) => ({ amount: x.amount, paid_on: x.paid_on }));
       o.events = o.events.filter((e) => e.kind !== 'internal');
     }
     return o;
@@ -242,6 +249,7 @@ module.exports = function wholesale(ctx) {
     db.prepare('UPDATE ws_orders SET subtotal=?, discount=?, total=? WHERE id=?').run(subtotal, discount, subtotal - discount, orderId);
     const own = lines.filter((l) => l.own).reduce((t, l) => t + l.qty, 0);
     db.prepare('UPDATE ws_orders SET own_received = MIN(own_received, ?) WHERE id = ?').run(own, orderId);
+    syncPaid('ws_order', orderId); // a new total can make it paid or not paid
   }
 
   // ---------- stock ----------
@@ -353,7 +361,7 @@ module.exports = function wholesale(ctx) {
       pending: one("SELECT COUNT(*) n FROM ws_orders WHERE status = 'pending'").n,
       in_work: one("SELECT COUNT(*) n FROM ws_orders WHERE status IN ('accepted','production')").n,
       ready: one("SELECT COUNT(*) n FROM ws_orders WHERE status = 'ready'").n,
-      unpaid_amount: one("SELECT COALESCE(SUM(total),0) n FROM ws_orders WHERE status IN ('accepted','production','ready','delivered') AND paid = 0").n,
+      unpaid_amount: one(`SELECT COALESCE(SUM(total - ${PAID_SQL('ws_order', 'ws_orders.id')}),0) n FROM ws_orders WHERE status IN ('accepted','production','ready','delivered') AND paid = 0`).n,
       month_total: one("SELECT COALESCE(SUM(total),0) n FROM ws_orders WHERE status IN ('accepted','production','ready','delivered') AND created_at >= ?", since).n,
       month_orders: one("SELECT COUNT(*) n FROM ws_orders WHERE status IN ('accepted','production','ready','delivered') AND created_at >= ?", since).n,
       wholesalers: one('SELECT COUNT(*) n FROM wholesalers WHERE archived = 0').n,
@@ -379,6 +387,8 @@ module.exports = function wholesale(ctx) {
         const oid = db.prepare(`INSERT INTO ws_orders (wholesaler_id, created_at, created_by, customer_note, admin_note, due_date, paid, updated_at)
           VALUES (?,?,?,?,?,?,?,?)`).run(w.id, now, req.user, str(b.customer_note, 500), str(b.admin_note, 500), str(b.due_date, 10), b.paid ? 1 : 0, now).lastInsertRowid;
         writeLines(oid, lines, b.discount);
+        db.prepare('UPDATE ws_orders SET paid = 0 WHERE id = ?').run(oid);
+        applyPaidChoice('ws_order', oid, { paid: !!b.paid, paid_amount: b.paid_amount, received_by: b.received_by }, req.user);
         event(oid, req.user, 'created', 'pending', 'Order written by Yalla Wear');
         return oid;
       })();
@@ -404,11 +414,14 @@ module.exports = function wholesale(ctx) {
           const d = Math.max(0, Math.min(int(b.discount), o.subtotal));
           db.prepare('UPDATE ws_orders SET discount = ?, total = subtotal - ? WHERE id = ?').run(d, d, id);
         }
-        db.prepare(`UPDATE ws_orders SET customer_note = ?, admin_note = ?, due_date = ?, paid = ?, updated_at = ? WHERE id = ?`)
+        db.prepare(`UPDATE ws_orders SET customer_note = ?, admin_note = ?, due_date = ?, updated_at = ? WHERE id = ?`)
           .run(b.customer_note != null ? str(b.customer_note, 500) : o.customer_note, b.admin_note != null ? str(b.admin_note, 500) : o.admin_note,
-            b.due_date != null ? str(b.due_date, 10) : o.due_date, b.paid != null ? (b.paid ? 1 : 0) : o.paid, nowISO(), id);
+            b.due_date != null ? str(b.due_date, 10) : o.due_date, nowISO(), id);
+        // paid switch: on = pay what is left, off on a fully paid order = take its payments off; part payments stay
+        applyPaidChoice('ws_order', id, { paid: b.paid }, req.user, { editing: true });
+        const after = db.prepare('SELECT paid FROM ws_orders WHERE id = ?').get(id).paid;
         if (b.items) event(id, req.user, 'edited', null, 'Order changed by Yalla Wear');
-        if (b.paid != null && !!b.paid !== !!o.paid) event(id, req.user, 'paid', null, b.paid ? 'Marked as paid' : 'Marked as not paid');
+        if (!!after !== !!o.paid) event(id, req.user, 'paid', null, after ? 'Marked as paid' : 'Marked as not paid');
       })();
       if (b.items) fire('wsOrderChanged', id, req.user);
       res.json({ order: orderFull(id), state: ctx.buildState() });
@@ -430,6 +443,7 @@ module.exports = function wholesale(ctx) {
   }
   // the to-do list uses it too: ticking "delivered" on a wholesale order moves the order
   hooks.wsSetStatus = setStatus;
+  hooks.wsOrderFull = (id) => orderFull(id);
   app.post('/api/ws-orders/:id/status', auth, (req, res, next) => {
     try {
       const id = int(req.params.id);

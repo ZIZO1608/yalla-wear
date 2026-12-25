@@ -701,7 +701,7 @@
   function openRestock(pid, opening = false) {
     pid = pid || currentPid();
     if (!pid) return toast('err', 'Add a product first');
-    const rc = { cur: productById(pid).cost_currency || 'SYP' };
+    const rc = { cur: productById(pid).cost_currency || 'SYP', by: 'none' };
     const render = () => {
       const p = productById(pid), colors = colorsOf(pid), sizes = sizesOf(pid);
       return `${sheetHead(opening ? 'Opening stock' : 'Restock')}
@@ -722,6 +722,9 @@
           <div class="field" data-rrate-row ${rc.cur === 'USD' ? '' : 'hidden'}><label>Dollar rate for this batch ($1 = ? ${esc(cur())})</label>
             <input class="input num" type="number" min="1" inputmode="numeric" data-rrate value="${usdRate() || ''}" placeholder="e.g. 13000" /></div>
           <label class="switch"><span>Save as ${esc(p.name)}'s cost for new sales</span><input type="checkbox" data-rupdate checked /></label>
+          <div class="field" style="margin:12px 0 0"><label>Who paid for this batch?</label><div class="chips" data-rby>
+            ${[['none', "Don't track"], ...holders().map((h) => [h, holderName(h)])].map(([v, l]) => `<button type="button" class="chip ${rc.by === v ? 'on' : ''}" data-v="${esc(v)}">${esc(l)}</button>`).join('')}</div>
+            <div class="hint">Takes pieces × cost out of their cash on the Finance page</div></div>
         </div>
         <div class="field" style="margin-top:14px"><label>Note (optional)</label><input class="input" data-note placeholder="${opening ? 'Opening stock' : 'e.g. new batch from supplier'}" /></div>
         <button class="btn primary block" data-save>Add to stock</button>` : `<div class="empty"><b>No colors or sizes yet</b>Edit the product first.</div>`}
@@ -736,28 +739,37 @@
         $$('[data-rcur] button', sh).forEach((x) => x.classList.toggle('on', x === b));
         $('[data-rrate-row]', sh).hidden = rc.cur !== 'USD';
       }));
+      $$('[data-rby] button', sh).forEach((b) => (b.onclick = () => { rc.by = b.dataset.v; $$('[data-rby] button', sh).forEach((x) => x.classList.toggle('on', x === b)); }));
       const save = $('[data-save]', sh);
       if (!save) return;
       save.onclick = () => busy(save, async () => {
         const items = $$('input[data-c]', sh).filter((i) => Math.round(Number(i.value)) > 0).map((i) => ({ color_id: +i.dataset.c, size_id: +i.dataset.s, qty: Math.round(Number(i.value)) }));
         if (!items.length) return toast('err', 'Nothing to add', 'Type a number in at least one box');
         const rawCost = $('[data-rcost]', sh).value.trim();
-        const costAmount = toMinor(rawCost, rc.cur);
+        let costAmount = toMinor(rawCost, rc.cur), costCur = rc.cur;
         if (rawCost && (costAmount == null || costAmount < 0)) { $('[data-rcost]', sh).focus(); return toast('err', 'The cost must be a number'); }
-        const rate = Math.round(Number($('[data-rrate]', sh).value));
-        if (costAmount != null && rc.cur === 'USD' && !(rate > 0)) { $('[data-rrate]', sh).focus(); return toast('err', 'Type the dollar rate', 'How many SYP for $1 when you bought this batch'); }
+        let rate = Math.round(Number($('[data-rrate]', sh).value));
+        const prod = productById(pid);
+        if (rc.by !== 'none' && costAmount == null) {
+          // who paid, but no cost typed: the product's saved cost is what this batch cost
+          if (prod.cost == null) { $('[data-rcost]', sh).focus(); return toast('err', 'Type the cost per piece', 'So the app knows how much was paid'); }
+          costAmount = prod.cost; costCur = prod.cost_currency || 'SYP'; rate = costCur === 'USD' ? (prod.cost_currency === rc.cur && rate > 0 ? rate : usdRate()) : rate;
+        }
+        if (costAmount != null && costCur === 'USD' && !(rate > 0)) { $('[data-rrate]', sh).focus(); return toast('err', 'Type the dollar rate', 'How many SYP for $1 when you bought this batch'); }
         try {
           const r = await api('/api/restock', { body: {
             items, note: $('[data-note]', sh).value || (opening ? 'Opening stock' : ''),
-            cost_amount: costAmount, cost_currency: rc.cur, usd_rate: rc.cur === 'USD' ? rate : null, update_product: $('[data-rupdate]', sh).checked,
+            cost_amount: costAmount, cost_currency: costCur, usd_rate: costCur === 'USD' ? rate : null, update_product: $('[data-rupdate]', sh).checked,
+            paid_by: rc.by,
           } });
           S.data = r.state; S.pid = pid; closeSheet();
           const total = items.reduce((t, i) => t + i.qty, 0);
           const keys = items.map((i) => `${i.color_id}:${i.size_id}`);
           const pname = productById(pid).name;
           refreshView(keys);
-          undoable(`+${total} piece${total === 1 ? '' : 's'} added`, pname, async () => {
+          undoable(`+${total} piece${total === 1 ? '' : 's'} added`, r.purchase_id ? `${pname} · paid by ${holderName(rc.by)}` : pname, async () => {
             const u = await api('/api/stock/undo', { body: { items: items.map((i) => ({ color_id: i.color_id, size_id: i.size_id, delta: -i.qty })), note: 'Undo restock' } });
+            if (r.purchase_id) await api(`/api/cash-moves/${r.purchase_id}/delete`, { body: {} });
             S.data = u.state; refreshView(keys); toast('ok', 'Restock undone', `${total} piece${total === 1 ? '' : 's'} taken back out · ${pname}`);
           });
         } catch (e) { toast('err', e.message); }
@@ -815,7 +827,10 @@
       <div class="cart" data-cart></div>
       <div class="row">
         <div class="field"><label>Discount (${esc(cur())})</label><input class="input num" data-discount type="number" min="0" inputmode="numeric" placeholder="0" value="${E && E.discount ? E.discount : ''}" /></div>
-        <div class="field"><label>Payment</label><label class="switch"><span data-paid-lbl>${!E || E.paid ? 'Paid' : 'Not paid yet'}</span><input type="checkbox" data-paid ${!E || E.paid ? 'checked' : ''} /></label></div>
+        ${E ? `<div class="field"><label>Payment</label><label class="switch"><span data-paid-lbl>${E.paid ? 'Paid' : 'Not paid yet'}</span><input type="checkbox" data-paid ${E.paid ? 'checked' : ''} /></label>
+          ${!E.paid && E.paid_amount > 0 ? `<div class="hint">${fmt(E.paid_amount)} paid so far — switch on if they paid the rest</div>` : ''}</div>`
+          : `<div class="field"><label>Payment</label><div class="seg pay-seg"><button type="button" class="on" data-pm="paid">Paid</button><button type="button" data-pm="part">Part</button><button type="button" data-pm="none">Not paid</button></div>
+          <input class="input num" data-part type="number" min="1" inputmode="numeric" placeholder="Paid now" hidden style="margin-top:8px" /></div>`}
       </div>
       <div class="gift-box ${G.on ? 'on' : ''}" data-gift-box>
         <label class="switch gift-switch"><span>🎁 This is a gift <small class="ar">هدية</small></span><input type="checkbox" data-g="on" ${G.on ? 'checked' : ''} /></label>
@@ -998,7 +1013,15 @@
       renderTotals();
     }));
     $('[data-discount]', sh).oninput = renderTotals;
-    $('[data-paid]', sh).onchange = (e) => { $('[data-paid-lbl]', sh).textContent = e.target.checked ? 'Paid' : 'Not paid yet'; };
+    let payMode = 'paid';
+    if (E) $('[data-paid]', sh).onchange = (e) => { $('[data-paid-lbl]', sh).textContent = e.target.checked ? 'Paid' : 'Not paid yet'; };
+    else $$('[data-pm]', sh).forEach((b) => (b.onclick = () => {
+      payMode = b.dataset.pm;
+      $$('[data-pm]', sh).forEach((q) => q.classList.toggle('on', q === b));
+      const part = $('[data-part]', sh);
+      part.hidden = payMode !== 'part';
+      if (!part.hidden) part.focus();
+    }));
     $('[data-save]', sh).onclick = async (e) => {
       const name = $('[data-name]', sh).value.trim();
       if (!name) { $('[data-name]', sh).focus(); return toast('err', 'Client name is missing'); }
@@ -1006,13 +1029,15 @@
       const contact = parseContact(ci.value);
       if (contact.type === 'unknown') { ci.focus(); return toast('err', 'Check the contact', 'Type a phone number or an Instagram @username'); }
       if (D.pick.back) return toast('err', 'One line is still open above', 'Tap “Put back in sale” or pick another size');
+      const partNow = !E && payMode === 'part' ? Math.round(Number($('[data-part]', sh).value) || 0) : 0;
+      if (!E && payMode === 'part' && !(partNow > 0)) { $('[data-part]', sh).focus(); return toast('err', 'How much did they pay now?', 'Type the part they paid, or pick Not paid'); }
       e.target.disabled = true; e.target.textContent = 'Saving…';
       try {
         const body = {
           client_id: D.client ? D.client.id : null,
           customer_name: name, customer_phone: contact.phone, customer_instagram: contact.instagram,
           items: D.items.map((i) => ({ id: i.id, color_id: i.color_id, size_id: i.size_id, qty: i.qty, print_type: i.print_type, unit_price: i.unit_price, free: !!i.free })),
-          discount: Number($('[data-discount]', sh).value) || 0, paid: $('[data-paid]', sh).checked, note: $('[data-note]', sh).value,
+          discount: Number($('[data-discount]', sh).value) || 0, paid: E ? $('[data-paid]', sh).checked : payMode === 'paid', paid_amount: partNow, note: $('[data-note]', sh).value,
           gift: G.on, gift_to: G.to, gift_message: G.message, gift_hide_prices: G.hide, gift_wrap: wrapFee(),
         };
         const r = await api(E ? `/api/sales/${E.id}` : '/api/sales', { method: E ? 'PUT' : 'POST', body });
@@ -1142,7 +1167,8 @@
       `إيصالك · Your receipt ${invNo(sale.id)}`,
       ...sale.items.map((i) => '• ' + itemLine(i, sale.gift_hide_prices)),
       ...(sale.gift_wrap && !sale.gift_hide_prices ? [`• Gift wrap +${fmt(sale.gift_wrap)}`] : []),
-      ...(sale.gift_hide_prices ? (sale.paid ? [] : ['(not paid yet)']) : [`Total: ${money(sale.total)}${sale.paid ? '' : ' (not paid yet)'}`]),
+      ...(sale.gift_hide_prices ? (sale.paid ? [] : [sale.paid_amount > 0 ? '(part paid)' : '(not paid yet)'])
+        : [`Total: ${money(sale.total)}${sale.paid ? '' : sale.paid_amount > 0 ? ` (paid ${fmt(sale.paid_amount)}, ${money(sale.balance)} left)` : ' (not paid yet)'}`]),
       ...(link ? ['', link] : []),
     ].join('\n');
   }
@@ -1167,6 +1193,91 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   }
 
+  // ---------- payments (sales and wholesale orders): part payments, who got the money ----------
+  function holderName(h) { return h === 'shop' ? 'Shop cash' : cap(h); }
+  function holders() { return [...new Set([...(S.users || []), S.me].filter(Boolean)), 'shop']; }
+  function payPill(x) {
+    if (x.paid) return '<span class="pill paid">Paid</span>';
+    if (x.paid_amount > 0) return `<span class="pill part">Part paid · ${fmt(x.balance)} left</span>`;
+    return '<span class="pill unpaid">Not paid</span>';
+  }
+  function paymentsBlock(x) {
+    if (!(x.total > 0)) return '';
+    const paid = x.paid_amount || 0, w = Math.min(100, Math.round((paid / x.total) * 100));
+    const list = x.payments || [];
+    return `<div class="pay-box ${x.paid ? 'full' : paid ? 'part' : ''}">
+      <div class="pay-head"><span>Payments</span><b class="num">${fmt(paid)} <small>of ${fmt(x.total)} ${esc(cur())}</small></b></div>
+      <div class="pay-bar"><i style="width:${w}%"></i></div>
+      ${x.balance > 0 ? `<div class="pay-left"><b class="num">${fmt(x.balance)} ${esc(cur())}</b> left to pay</div>`
+        : x.balance < 0 ? `<div class="pay-left over">Paid ${fmt(-x.balance)} ${esc(cur())} more than the total — give it back, or delete a payment</div>`
+          : '<div class="pay-left done">Paid in full ✓</div>'}
+      ${list.length ? `<div class="pay-list">${list.map((p) => `<div class="pay-row">
+        <span class="pr-main"><b class="num">${fmt(p.amount)}</b><small>${dateOnly(p.paid_on + 'T12:00:00')} · ${esc(holderName(p.received_by))} got it${p.note ? ' · ' + esc(p.note) : ''}</small></span>
+        <button class="x" data-pay-del="${p.id}" aria-label="Delete this payment">×</button></div>`).join('')}</div>` : ''}
+      ${x.balance > 0 ? `<button class="btn block" data-pay-add>${icon.plus}Add a payment</button>` : ''}
+    </div>`;
+  }
+  // apply(r) repaints the sheet with the answer ({sale|order, state})
+  function wirePayments(sh, kind, x, label, apply) {
+    $$('[data-pay-del]', sh).forEach((b) => (b.onclick = () => busy(b, async () => {
+      const ids = [Number(b.dataset.payDel)];
+      const p = (x.payments || []).find((q) => q.id === ids[0]);
+      try {
+        apply(await api('/api/payments/delete', { body: { ids } }));
+        undoable('Payment deleted', `${label}${p ? ' · ' + fmt(p.amount) + ' ' + cur() : ''}`, async () => apply(await api('/api/payments/delete', { body: { ids, deleted: false } })));
+      } catch (e) { toast('err', 'Could not delete it', e.message); }
+    })));
+    const add = $('[data-pay-add]', sh);
+    if (add) add.onclick = () => openPaymentSheet(kind, x, label, apply);
+  }
+  function openPaymentSheet(kind, x, label, apply) {
+    let who = S.me;
+    const left = Math.max(0, x.balance);
+    const sh = openSheet(`${sheetHead('Add a payment')}
+      <p class="muted" style="margin:-4px 0 14px">${esc(label)} · <b class="num">${fmt(left)} ${esc(cur())}</b> left to pay</p>
+      <div class="field"><label>How much did they pay? (${esc(cur())})</label><input class="input num" data-amt type="number" min="1" inputmode="numeric" value="${left || ''}" />
+        <div class="hint" data-amt-hint></div></div>
+      <div class="field"><label>Who got the money?</label><div class="chips">${holders().map((h) => `<button type="button" class="chip ${h === who ? 'on' : ''}" data-who="${esc(h)}">${esc(holderName(h))}</button>`).join('')}</div></div>
+      <div class="row">
+        <div class="field"><label>Date</label><input class="input" type="date" data-day value="${dayStr()}" max="${dayStr()}" /></div>
+        <div class="field"><label>Note (optional)</label><input class="input" data-pnote maxlength="200" placeholder="e.g. deposit" /></div>
+      </div>
+      <button class="btn primary block" data-save>Save payment</button>`);
+    const amt = $('[data-amt]', sh), hint = $('[data-amt-hint]', sh);
+    const paintHint = () => {
+      const n = Math.round(Number(amt.value) || 0);
+      hint.className = 'hint' + (n > left ? ' bad' : '');
+      hint.textContent = !n ? '' : n > left ? `That is ${fmt(n - left)} more than what is left` : n === left ? 'Pays the rest — fully paid ✓' : `${fmt(left - n)} ${cur()} will still be left`;
+    };
+    amt.oninput = paintHint; paintHint();
+    $$('[data-who]', sh).forEach((b) => (b.onclick = () => { who = b.dataset.who; $$('[data-who]', sh).forEach((q) => q.classList.toggle('on', q === b)); }));
+    $('[data-save]', sh).onclick = (e) => busy(e.currentTarget, async () => {
+      const amount = Math.round(Number(amt.value) || 0);
+      if (!(amount > 0)) { amt.focus(); return toast('err', 'Type the amount'); }
+      try {
+        const r = await api('/api/payments', { body: { kind, ref_id: x.id, amount, received_by: who, paid_on: $('[data-day]', sh).value, note: $('[data-pnote]', sh).value } });
+        closeSheet();
+        apply(r);
+        undoable('Payment saved ✓', `${fmt(amount)} ${cur()} · ${holderName(who)} got it`, async () => apply(await api('/api/payments/delete', { body: { ids: [r.payment_id] } })));
+      } catch (err) { toast('err', 'Could not save it', err.message); }
+    });
+    if (matchMedia('(hover: hover)').matches) setTimeout(() => amt.select(), 200);
+  }
+  // "Mark fully paid" pays what is left; "Mark as not paid" removes every payment. Both can be undone.
+  async function togglePaid(kind, x, label, apply) {
+    if (!x.paid) {
+      const r = await api('/api/payments', { body: { kind, ref_id: x.id, amount: Math.max(1, x.balance), received_by: S.me } });
+      apply(r);
+      undoable('Fully paid ✓', `${label} · ${fmt(x.balance)} ${cur()} to ${holderName(S.me)}`, async () => apply(await api('/api/payments/delete', { body: { ids: [r.payment_id] } })));
+    } else {
+      const ids = (x.payments || []).map((p) => p.id);
+      if (!ids.length) return;
+      apply(await api('/api/payments/delete', { body: { ids } }));
+      undoable('Marked as not paid', `${label} · its payments were removed`, async () => apply(await api('/api/payments/delete', { body: { ids, deleted: false } })));
+    }
+  }
+  const paidBtnLabel = (x) => (x.paid ? 'Mark as not paid' : x.paid_amount > 0 ? `Pay the rest ✓` : 'Mark as paid ✓');
+
   async function openSaleDetail(id) {
     let { sale, profit } = await api(`/api/sales/${id}`);
     const sh = openSheet(`${sheetHead(invNo(sale.id))}<div data-body></div>`);
@@ -1174,7 +1285,7 @@
       const cancelled = !!sale.cancelled_at;
       $('[data-body]', sh).innerHTML = `
         <div style="display:flex;gap:8px;align-items:center;margin:-6px 0 12px;flex-wrap:wrap">
-          ${cancelled ? '<span class="pill cancelled">Cancelled</span>' : sale.paid ? '<span class="pill paid">Paid</span>' : '<span class="pill unpaid">Not paid</span>'}
+          ${cancelled ? '<span class="pill cancelled">Cancelled</span>' : payPill(sale)}
           ${!cancelled && sale.delivered_at ? `<span class="pill done" title="${esc(dateFmt(sale.delivered_at))}">📦 Delivered</span>` : ''}
           <span class="muted" style="font-size:13px">${dateFmt(sale.created_at)} · by ${esc(sale.created_by)}</span>
         </div>
@@ -1200,11 +1311,12 @@
         ${cancelled ? `<p class="muted" style="font-size:13px">Cancelled ${dateFmt(sale.cancelled_at)} by ${esc(sale.cancelled_by)} — the pieces went back to stock.</p>
         <button class="btn block" data-restore-sale>${icon.undo}Undo cancel — bring this sale back</button>
         <button class="btn danger block" data-delete-sale style="margin-top:10px">${icon.trash}Delete forever</button>` : `
+        ${paymentsBlock(sale)}
         <div class="receipt-preview hidden" data-prev></div>
         ${receiptButtons(sale)}
         <button class="btn block" data-edit-sale style="margin-top:10px">${icon.edit}Edit sale (name, items, prices, gift…)</button>
         <div class="actions-grid">
-          <button class="btn" data-toggle-paid>${sale.paid ? 'Mark as not paid' : 'Mark as paid ✓'}</button>
+          <button class="btn" data-toggle-paid>${paidBtnLabel(sale)}</button>
           <button class="btn" data-toggle-delivered>${sale.delivered_at ? 'Not delivered yet' : '📦 Mark delivered'}</button>
         </div>
         ${sale.delivered_at ? `<p class="muted" style="font-size:12px;margin:8px 0 0">Delivered ${dateFmt(sale.delivered_at)} by ${esc(sale.delivered_by || '')}</p>` : ''}
@@ -1241,12 +1353,9 @@
           undoable(want ? 'Delivered 📦' : 'Marked not delivered', invNo(sale.id), async () => { apply(await api(`/api/sales/${sale.id}/delivered`, { body: { delivered: !want } })); S.todo = null; });
         } catch (err) { toast('err', err.message); }
       });
+      wirePayments(sh, 'sale', sale, invNo(sale.id), apply);
       $('[data-toggle-paid]', sh).onclick = (e) => busy(e.currentTarget, async () => {
-        const want = !sale.paid;
-        try {
-          await setPaid(want);
-          undoable(want ? 'Marked as paid' : 'Marked as not paid', invNo(sale.id), async () => { await setPaid(!want); toast('ok', 'Undone', `${invNo(sale.id)} is ${want ? 'not paid' : 'paid'} again`); });
-        } catch (err) { toast('err', err.message); }
+        try { await togglePaid('sale', sale, invNo(sale.id), apply); } catch (err) { toast('err', err.message); }
       });
       $('[data-cancel]', sh).onclick = async (e) => {
         const btn = e.currentTarget;
@@ -1261,7 +1370,6 @@
       };
     };
     const apply = (r) => { sale = r.sale; S.data = r.state; if (sh.isConnected) paint(); renderShell(); };
-    const setPaid = async (paid) => apply(await api(`/api/sales/${sale.id}/paid`, { body: { paid } }));
     const restoreSale = async () => {
       apply(await api(`/api/sales/${sale.id}/restore`, { body: {} }));
       toast('ok', 'Sale is back', `${invNo(sale.id)} · the pieces left stock again`);
@@ -1405,8 +1513,12 @@
         const fresh = $(`.swipe[data-sid="${sale.id}"]`);
         if (fresh) fresh.classList.add(want ? 'pop-paid' : 'pop-unpaid');
       }
-      undoable(want ? 'Paid ✓' : 'Marked as not paid', `${invNo(sale.id)} · ${sale.customer_name}`, async () => {
-        const u = await api(`/api/sales/${sale.id}/paid`, { body: { paid: !want } });
+      undoable(want ? (sale.paid_amount > 0 ? 'Rest paid ✓' : 'Paid ✓') : 'Marked as not paid', `${invNo(sale.id)} · ${sale.customer_name}`, async () => {
+        // undo only what this swipe did: delete the payment it added, or bring back the ones it removed
+        const ch = r.change || {};
+        const u = ch.added ? await api('/api/payments/delete', { body: { ids: [ch.added] } })
+          : ch.removed && ch.removed.length ? await api('/api/payments/delete', { body: { ids: ch.removed, deleted: false } })
+            : await api(`/api/sales/${sale.id}/paid`, { body: { paid: !want } });
         S.data = u.state; replaceSale(u.sale);
         if (S.view === 'sales') reloadSales().catch(() => {});
       });
@@ -1459,7 +1571,7 @@
   function saleRow(s) {
     {
       const pcs = s.items.reduce((t, i) => t + i.qty, 0);
-      const state = s.cancelled_at ? '<span class="pill cancelled">Cancelled</span>' : s.paid ? '<span class="pill paid">Paid</span>' : '<span class="pill unpaid">Not paid</span>';
+      const state = s.cancelled_at ? '<span class="pill cancelled">Cancelled</span>' : payPill(s);
       return `<button class="sale ${s.cancelled_at ? 'is-cancelled' : s.paid ? '' : 'is-unpaid'}" data-id="${s.id}">
         <div class="main">
           <div class="top"><span class="inv">${invNo(s.id)}</span><span class="who" dir="auto">${esc(s.customer_name)}</span>${state}${s.delivered_at && !s.cancelled_at ? '<span class="pill done" title="Delivered">📦</span>' : ''}${s.gift ? '<span class="pill gift" title="Gift">🎁</span>' : ''}</div>
@@ -2097,7 +2209,7 @@
     const pcs = o.items.reduce((t, i) => t + i.qty, 0);
     return `<button class="sale ws-row ${o.status === 'pending' ? 'is-unpaid' : ['rejected', 'cancelled'].includes(o.status) ? 'is-cancelled' : ''}" data-oid="${o.id}">
       <div class="main">
-        <div class="top"><span class="inv">${o.order_no}</span><span class="who" dir="auto">${esc(o.business_name)}</span>${wsPill(o.status)}${WS_ACTIVE.includes(o.status) && !o.paid ? '<span class="pill unpaid">Not paid</span>' : ''}</div>
+        <div class="top"><span class="inv">${o.order_no}</span><span class="who" dir="auto">${esc(o.business_name)}</span>${wsPill(o.status)}${WS_ACTIVE.includes(o.status) && !o.paid ? payPill(o) : ''}</div>
         <div class="items">${o.items.slice(0, 6).map((i) => `<span class="mini"><i class="sw" style="background:${esc(i.hex)}"></i>${i.qty}× ${esc(i.product)} ${esc(i.color)} ${esc(i.size)}</span>`).join('')}${o.items.length > 6 ? `<span class="mini">+${o.items.length - 6} more</span>` : ''}</div>
         <div class="when">${dateFmt(o.created_at)}${o.own_pcs ? ` · 🎨 ${o.own_pcs} their pieces (got ${o.own_received})` : ''}${o.designs && o.designs.length ? ` · 🎨 ${o.designs.map((d) => d.name || '?').join(', ')}${o.designs_missing ? ' ⚠️' : ''}` : ''}${o.files && o.files.length ? ` · 📎 ${o.files.length}` : ''}${o.due_date ? ` · due ${esc(o.due_date)}` : ''}${o.customer_note ? ` · “${esc(o.customer_note.slice(0, 60))}”` : ''}</div>
       </div>
@@ -2109,7 +2221,7 @@
   const orderAsSale = (o) => ({
     id: o.id, invoice_no: o.order_no, title: ['INVOICE', 'فاتورة'], client_label: 'Wholesaler', client_label_ar: 'تاجر الجملة',
     customer_name: o.business_name, customer_phone: o.phone, customer_instagram: o.instagram, created_at: o.created_at,
-    items: o.items.map((it) => (it.own ? { ...it, product: `${it.product} (your piece)`, product_ar: `${it.product} (قطعتك)` } : it)), subtotal: o.subtotal, discount: o.discount, total: o.total, paid: o.paid,
+    items: o.items.map((it) => (it.own ? { ...it, product: `${it.product} (your piece)`, product_ar: `${it.product} (قطعتك)` } : it)), subtotal: o.subtotal, discount: o.discount, total: o.total, paid: o.paid, paid_amount: o.paid_amount || 0, balance: o.balance,
     note: [o.due_date ? `Due date: ${o.due_date}` : '', o.customer_note ? `Note: ${o.customer_note}` : ''].filter(Boolean).join(' · '),
   });
   const invoiceCache = new Map();
@@ -2144,7 +2256,7 @@
     return [
       `مرحبا ${hi} 👋`,
       `Your Yalla Wear order ${o.order_no}: ${s.en} · ${s.ar}`,
-      ...(o.status === 'pending' ? [] : [`Total: ${money(o.total)}${WS_ACTIVE.includes(o.status) && !o.paid ? ' (not paid yet)' : ''}`]),
+      ...(o.status === 'pending' ? [] : [`Total: ${money(o.total)}${WS_ACTIVE.includes(o.status) && !o.paid ? (o.paid_amount > 0 ? ` (paid ${fmt(o.paid_amount)}, ${money(o.balance)} left)` : ' (not paid yet)') : ''}`]),
       ...(o.due_date && !['delivered', 'rejected', 'cancelled'].includes(o.status) ? [`Ready by: ${o.due_date}`] : []),
       '',
       `Follow your order and download the invoice: ${portalLink()}`,
@@ -2188,7 +2300,7 @@
       $('.sheet-title', sh).textContent = o.order_no;
       $('[data-body]', sh).innerHTML = `
         <div style="display:flex;gap:8px;align-items:center;margin:-6px 0 12px;flex-wrap:wrap">
-          ${wsPill(st)}${WS_ACTIVE.includes(st) ? (o.paid ? '<span class="pill paid">Paid</span>' : '<span class="pill unpaid">Not paid</span>') : ''}
+          ${wsPill(st)}${WS_ACTIVE.includes(st) ? payPill(o) : ''}
           <span class="muted" style="font-size:13px">${dateFmt(o.created_at)} · by ${esc(o.created_by)}</span>
         </div>
         ${closed ? '' : `<div class="ws-steps">${WS_FLOW.map((s, i) => `<button class="ws-step ${i < idx ? 'done' : i === idx ? 'now' : ''}" data-set="${s}" title="Set to ${WS_STATUS[s].en}"><i></i><span>${WS_STATUS[s].en}</span></button>`).join('')}</div>`}
@@ -2221,6 +2333,7 @@
           ${o.discount ? `<div class="line"><span>Subtotal</span><span class="num">${fmt(o.subtotal)}</span></div><div class="line"><span>Discount</span><span class="num">−${fmt(o.discount)}</span></div>` : ''}
           <div class="grand"><span>Total · ${pcs} pcs</span><b class="num" ${closed ? 'style="text-decoration:line-through;color:var(--muted)"' : ''}>${fmt(o.total)} <small style="font-size:14px;font-family:var(--ui)">${esc(cur())}</small></b></div>
         </div>
+        ${WS_ACTIVE.includes(st) ? paymentsBlock(o) : ''}
         ${o.designs.length ? `<div class="label" style="margin:16px 0 8px">🎨 What we print${o.designs_missing ? ` · <span style="color:var(--red)">${o.designs_missing} not complete</span>` : ''}</div>
         <div class="rv-designs">${o.designs.map((d, di) => {
           const sides = ['front', ...(d.print_type === 'front_back' ? ['back'] : [])];
@@ -2242,7 +2355,7 @@
         </div>
         <div class="actions-grid">
           <button class="btn" data-edit-order>${icon.edit}Edit order</button>
-          ${WS_ACTIVE.includes(st) ? `<button class="btn" data-paid>${o.paid ? 'Mark as not paid' : 'Mark as paid ✓'}</button>` : ''}
+          ${WS_ACTIVE.includes(st) ? `<button class="btn" data-paid>${paidBtnLabel(o)}</button>` : ''}
         </div>
         ${closed ? '' : `<button class="btn danger block" data-reject style="margin-top:4px">${st === 'pending' ? 'Reject order' : 'Cancel order'}</button>`}
         ${o.events.length ? `<div class="label" style="margin:22px 0 10px">History</div><div class="ws-events">${o.events.slice().reverse().map((e) => `
@@ -2314,13 +2427,10 @@
         if (!ok) return;
         try { o = (await api(`/api/ws-orders/${o.id}/files/${b.dataset.frm}`, { method: 'DELETE' })).order; if (sh.isConnected) paint(); } catch (e) { toast('err', e.message); }
       }));
+      if (WS_ACTIVE.includes(o.status)) wirePayments(sh, 'ws_order', o, o.order_no, apply);
       const pb = $('[data-paid]', sh);
       if (pb) pb.onclick = () => busy(pb, async () => {
-        const want = !o.paid;
-        try {
-          apply(await api(`/api/ws-orders/${o.id}`, { method: 'PUT', body: { paid: want } }));
-          undoable(want ? 'Marked as paid' : 'Marked as not paid', o.order_no, async () => apply(await api(`/api/ws-orders/${o.id}`, { method: 'PUT', body: { paid: !want } })));
-        } catch (e) { toast('err', e.message); }
+        try { await togglePaid('ws_order', o, o.order_no, apply); } catch (e) { toast('err', e.message); }
       });
     };
     paint();
@@ -2372,7 +2482,8 @@
       </div>
       <div class="field"><label>Their note (they see it)</label><input class="input" data-cnote dir="auto" value="${esc(o.customer_note || '')}" placeholder="Optional" /></div>
       <div class="field"><label>Your note (only you see it)</label><input class="input" data-anote dir="auto" value="${esc(o.admin_note || '')}" placeholder="Optional" /></div>
-      <label class="switch" style="margin-bottom:14px"><span>Paid</span><input type="checkbox" data-paid-sw ${o.paid ? 'checked' : ''} /></label>
+      <label class="switch" style="margin-bottom:${!o.paid && o.paid_amount > 0 ? 4 : 14}px"><span>Paid in full</span><input type="checkbox" data-paid-sw ${o.paid ? 'checked' : ''} /></label>
+      ${!o.paid && o.paid_amount > 0 ? `<div class="hint" style="margin-bottom:14px">${fmt(o.paid_amount)} paid so far — switch on if they paid the rest. Part payments are added on the order.</div>` : ''}
       <div class="totals" data-totals></div>
       <button class="btn primary block" data-save>${isNew ? 'Create order' : 'Save changes & update invoice'}</button>`, { wide: true });
 
@@ -2688,6 +2799,8 @@
           </div>
         </div>` : `<div class="empty"><b>No expenses in this period</b>Add ads, delivery, packaging, printing… so the net profit is real.<br><small>Buying the pieces is not an expense here: put that cost on the product or the restock.</small></div>`}
 
+      ${partnersSection(f)}
+
       <div class="section-head"><div class="section-title">Money tied up</div></div>
       <div class="fin-grid">
         <div class="card">
@@ -2730,6 +2843,171 @@
     if (owed) owed.onclick = () => { S.salesStatus = 'unpaid'; S.salesQ = ''; S.view = 'sales'; S.enter = true; window.scrollTo(0, 0); renderShell(); };
     const wsOwed = $('#fin-ws-owed');
     if (wsOwed) wsOwed.onclick = () => { S.view = 'wholesale'; S.enter = true; window.scrollTo(0, 0); renderShell(); };
+    wirePartners(el, f);
+  }
+
+  // ---------- partners & cash: who put money in, who took it out, who holds the cash now ----------
+  const MOVE_TXT = {
+    invest: (m) => `${holderName(m.holder)} put money in`,
+    withdraw: (m) => `${holderName(m.holder)} took money out`,
+    transfer: (m) => `${holderName(m.holder)} → ${holderName(m.to_holder)}`,
+    purchase: (m) => `${holderName(m.holder)} paid for stock`,
+    adjust: (m) => `${holderName(m.holder)}'s cash count fixed`,
+  };
+  function partnersSection(f) {
+    const P = f.partners;
+    if (!P) return '';
+    const c = esc(cur());
+    const maxCash = Math.max(1, ...P.cash.map((x) => Math.abs(x.amount)));
+    return `
+      <div class="section-head"><div class="section-title">Partners & cash</div></div>
+      <div class="fin-grid">
+        <div class="card">
+          <div class="label" style="margin-bottom:10px">Who holds the money now</div>
+          ${P.cash.map((x) => `<div class="fp">
+            <div class="fp-top"><b>${esc(holderName(x.who))}</b><span class="num ${x.amount < 0 ? 'neg' : ''}">${signed(x.amount)}</span></div>
+            <div class="fp-bar"><i class="${x.amount < 0 ? 'neg' : 'cash'}" style="width:${Math.round((Math.abs(x.amount) / maxCash) * 100)}%"></i></div></div>`).join('')}
+          <div class="calc" style="margin-top:6px"><div class="cl grand"><span>Cash in total</span><span class="num">${signed(P.cash_total)} <small>${c}</small></span></div></div>
+          <div class="row pt-btns"><button class="btn sm" id="cash-hand">⇄ Hand over cash</button><button class="btn sm" id="cash-fix">Fix a count</button></div>
+          <p class="muted" style="font-size:12px;margin:10px 0 0">Payments each person got − expenses and stock they paid + money put in − money taken out ± cash handed over. All time.</p>
+        </div>
+        <div class="card">
+          <div class="label" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center">Profit split
+            <button class="link-btn" id="split-edit">${P.partners.map((x) => x.pct).join(' / ')} · Change</button></div>
+          <div class="partners">${P.partners.map((x) => `<div class="partner">
+            <div class="pt-head"><b>${esc(holderName(x.who))}</b><span class="pill new">${x.pct}%</span></div>
+            <div class="pt-share"><small>Share of this period's profit</small><span class="num ${x.share_period < 0 ? 'neg' : 'pos'}">${signed(x.share_period)} <small>${c}</small></span></div>
+            <div class="calc">
+              <div class="cl"><span>Put in</span><span class="num">${fmt(x.put_in)}</span></div>
+              <div class="cl"><span>Share of all profit</span><span class="num">${signed(x.share_all)}</span></div>
+              <div class="cl"><span>Took out</span><span class="num">${x.took_out ? '−' : ''}${fmt(x.took_out)}</span></div>
+              <div class="cl total"><span>Their account</span><span class="num ${x.account < 0 ? 'neg' : ''}">${signed(x.account)}</span></div>
+              <div class="cl sub"><span>Cash in their hands</span><span class="num">${signed(x.holds)}</span></div>
+            </div>
+            <div class="row pt-btns"><button class="btn sm" data-invest="${esc(x.who)}">${icon.plus}Put in</button><button class="btn sm" data-withdraw="${esc(x.who)}">Take out</button></div>
+          </div>`).join('')}</div>
+          <p class="muted" style="font-size:12px;margin:8px 0 0">Account = what the business owes them: money put in + their share of all profit − what they took out.</p>
+        </div>
+      </div>
+      <div class="card moves-card">
+        <div class="label" style="margin-bottom:6px">Recent money moves</div>
+        ${P.moves.length ? P.moves.map((m) => `<div class="move-row">
+          <span class="mv-main"><b>${esc(MOVE_TXT[m.kind] ? MOVE_TXT[m.kind](m) : m.kind)}</b><small>${dateOnly(m.on_date + 'T12:00:00')} · by ${esc(m.created_by)}${m.note ? ' · ' + esc(m.note) : ''}</small></span>
+          <span class="num mv-amt ${m.kind === 'withdraw' || m.kind === 'purchase' || m.amount_syp < 0 ? 'neg' : ''}">${m.kind === 'adjust' ? (m.amount_syp < 0 ? '−' : '+') : ''}${fmt(Math.abs(m.amount_syp))}${m.currency === 'USD' ? `<small>${usd(m.amount)}</small>` : ''}</span>
+          <button class="x" data-move-del="${m.id}" aria-label="Delete this money move">×</button></div>`).join('')
+          : '<p class="muted" style="margin:0;font-size:13px">Nothing yet. Use Put in / Take out when a partner adds or takes money, and Hand over cash when one gives cash to another.</p>'}
+      </div>`;
+  }
+  function wirePartners(el, f) {
+    const P = f.partners;
+    if (!P) return;
+    const hand = $('#cash-hand'); if (hand) hand.onclick = () => openCashMove('transfer', S.me, P);
+    const fix = $('#cash-fix'); if (fix) fix.onclick = () => openCashMove('adjust', S.me, P);
+    const se = $('#split-edit'); if (se) se.onclick = () => openSplitEditor(P);
+    $$('[data-invest]', el).forEach((b) => (b.onclick = () => openCashMove('invest', b.dataset.invest, P)));
+    $$('[data-withdraw]', el).forEach((b) => (b.onclick = () => openCashMove('withdraw', b.dataset.withdraw, P)));
+    $$('[data-move-del]', el).forEach((b) => (b.onclick = () => busy(b, async () => {
+      const id = +b.dataset.moveDel;
+      const m = P.moves.find((x) => x.id === id);
+      try {
+        await api(`/api/cash-moves/${id}/delete`, { body: {} });
+        await reloadFinance();
+        undoable('Money move deleted', m ? `${MOVE_TXT[m.kind](m)} · ${fmt(Math.abs(m.amount_syp))} ${cur()}` : '', async () => {
+          await api(`/api/cash-moves/${id}/delete`, { body: { deleted: false } }); await reloadFinance();
+        });
+      } catch (e) { toast('err', 'Could not delete it', e.message); }
+    })));
+  }
+  function openCashMove(kind, who, P) {
+    const team = P.partners.map((x) => x.who);
+    const M = { holder: kind === 'invest' || kind === 'withdraw' ? (team.includes(who) ? who : team[0]) : who, to: '', currency: 'SYP' };
+    if (kind === 'transfer') M.to = holders().find((h) => h !== M.holder) || '';
+    const cashOf = (h) => (P.cash.find((x) => x.who === h) || {}).amount || 0;
+    const title = { invest: 'Put money in', withdraw: 'Take money out', transfer: 'Hand over cash', adjust: 'Fix a cash count' }[kind];
+    const chips = (list, attr, on) => `<div class="chips">${list.map((h) => `<button type="button" class="chip ${h === on ? 'on' : ''}" data-${attr}="${esc(h)}">${esc(holderName(h))}</button>`).join('')}</div>`;
+    const sh = openSheet(`${sheetHead(title)}
+      ${kind === 'adjust' ? `<p class="muted" style="margin:-4px 0 12px;font-size:14px">Count the cash someone really has. The app saves the difference, so "who holds the money" matches real life.</p>` : ''}
+      <div class="field"><label>${kind === 'transfer' ? 'Who gave the cash?' : kind === 'adjust' ? 'Whose cash?' : 'Which partner?'}</label>${chips(kind === 'invest' || kind === 'withdraw' ? team : holders(), 'h', M.holder)}</div>
+      ${kind === 'transfer' ? `<div class="field"><label>Who got it?</label><div data-to-wrap>${chips(holders().filter((h) => h !== M.holder), 'to', M.to)}</div></div>` : ''}
+      ${kind === 'adjust' ? `<div class="field"><label>How much cash do they really have now? (${esc(cur())})</label><input class="input num" data-actual type="number" min="0" inputmode="numeric" />
+        <div class="hint" data-adj-hint></div></div>`
+    : `<div class="row" style="align-items:flex-end">
+        <div class="field"><label>Amount</label><input class="input num" data-amt type="number" min="0" step="any" inputmode="decimal" placeholder="0" /></div>
+        <div class="field" style="flex:0 0 132px"><label>In</label><div class="seg" data-mcur><button type="button" data-v="SYP" class="on">SYP</button><button type="button" data-v="USD">USD $</button></div></div>
+      </div>
+      <div class="field" data-mrate-row hidden><label>Dollar rate ($1 = ? ${esc(cur())})</label><input class="input num" data-mrate type="number" min="1" inputmode="numeric" value="${usdRate() || ''}" placeholder="e.g. 13000" /></div>`}
+      <div class="row">
+        <div class="field"><label>Date</label><input class="input" type="date" data-day value="${dayStr()}" max="${dayStr()}" /></div>
+        <div class="field"><label>Note (optional)</label><input class="input" data-mnote maxlength="200" placeholder="${kind === 'invest' ? 'e.g. money for the new batch' : kind === 'withdraw' ? 'e.g. monthly share' : ''}" /></div>
+      </div>
+      <button class="btn primary block" data-save>Save</button>`);
+    const paintAdj = () => {
+      const h = $('[data-adj-hint]', sh); if (!h) return;
+      const now = cashOf(M.holder), v = $('[data-actual]', sh).value;
+      h.textContent = `The app thinks ${holderName(M.holder)} has ${money(now)}${v !== '' ? ` · difference ${signed(Math.round(Number(v)) - now)}` : ''}`;
+    };
+    const wireTo = () => $$('[data-to]', sh).forEach((b) => (b.onclick = () => { M.to = b.dataset.to; $$('[data-to]', sh).forEach((q) => q.classList.toggle('on', q === b)); }));
+    $$('[data-h]', sh).forEach((b) => (b.onclick = () => {
+      M.holder = b.dataset.h;
+      $$('[data-h]', sh).forEach((q) => q.classList.toggle('on', q === b));
+      if (kind === 'transfer') {
+        if (M.to === M.holder) M.to = holders().find((h) => h !== M.holder);
+        $('[data-to-wrap]', sh).innerHTML = chips(holders().filter((h) => h !== M.holder), 'to', M.to);
+        wireTo();
+      }
+      paintAdj();
+    }));
+    wireTo();
+    if (kind === 'adjust') { $('[data-actual]', sh).oninput = paintAdj; paintAdj(); }
+    $$('[data-mcur] button', sh).forEach((b) => (b.onclick = () => {
+      M.currency = b.dataset.v;
+      $$('[data-mcur] button', sh).forEach((q) => q.classList.toggle('on', q === b));
+      $('[data-mrate-row]', sh).hidden = M.currency !== 'USD';
+    }));
+    $('[data-save]', sh).onclick = (e) => busy(e.currentTarget, async () => {
+      const body = { kind, holder: M.holder, on_date: $('[data-day]', sh).value, note: $('[data-mnote]', sh).value };
+      if (kind === 'transfer') { if (!M.to) return toast('err', 'Pick who got the cash'); body.to_holder = M.to; }
+      if (kind === 'adjust') {
+        const v = $('[data-actual]', sh).value;
+        if (v === '' || !(Number(v) >= 0)) { $('[data-actual]', sh).focus(); return toast('err', 'Type how much cash there really is'); }
+        body.actual = Math.round(Number(v));
+      } else {
+        const amount = toMinor($('[data-amt]', sh).value, M.currency);
+        if (!(amount > 0)) { $('[data-amt]', sh).focus(); return toast('err', 'Type the amount'); }
+        const rate = Math.round(Number($('[data-mrate]', sh).value));
+        if (M.currency === 'USD' && !(rate > 0)) { $('[data-mrate]', sh).focus(); return toast('err', 'Type the dollar rate'); }
+        Object.assign(body, { amount, currency: M.currency, usd_rate: M.currency === 'USD' ? rate : null });
+      }
+      try {
+        const r = await api('/api/cash-moves', { body });
+        closeSheet();
+        await reloadFinance();
+        undoable(`${title} ✓`, `${MOVE_TXT[kind](r.move)} · ${fmt(Math.abs(r.move.amount_syp))} ${cur()}`, async () => {
+          await api(`/api/cash-moves/${r.move.id}/delete`, { body: {} }); await reloadFinance();
+        });
+      } catch (err) { toast('err', 'Could not save', err.message); }
+    });
+  }
+  function openSplitEditor(P) {
+    const before = Object.fromEntries(P.partners.map((x) => [x.who, x.pct]));
+    const sh = openSheet(`${sheetHead('Profit split')}
+      <p class="muted" style="margin:-4px 0 12px;font-size:14px">Each partner's share of the profit, in %. It must add up to 100.</p>
+      ${P.partners.map((x) => `<div class="field"><label>${esc(holderName(x.who))}</label><input class="input num" data-pct="${esc(x.who)}" type="number" min="0" max="100" inputmode="numeric" value="${x.pct}" /></div>`).join('')}
+      <div class="hint" data-sum style="margin:-4px 0 12px"></div>
+      <button class="btn primary block" data-save>Save split</button>`);
+    const read = () => Object.fromEntries($$('[data-pct]', sh).map((i) => [i.dataset.pct, Math.round(Number(i.value) || 0)]));
+    const paint = () => { const t = Object.values(read()).reduce((a, b) => a + b, 0); const h = $('[data-sum]', sh); h.textContent = `Total ${t}%${t === 100 ? ' ✓' : ` — ${t < 100 ? 100 - t + '% missing' : t - 100 + '% too much'}`}`; h.className = 'hint ' + (t === 100 ? 'ok' : 'bad'); };
+    $$('[data-pct]', sh).forEach((i) => (i.oninput = paint)); paint();
+    $('[data-save]', sh).onclick = (e) => busy(e.currentTarget, async () => {
+      try {
+        const split = read();
+        await api('/api/partners/split', { method: 'PUT', body: { split } });
+        closeSheet(); await reloadFinance();
+        undoable('Split saved ✓', Object.entries(split).map(([u, v]) => `${holderName(u)} ${v}%`).join(' · '), async () => {
+          await api('/api/partners/split', { method: 'PUT', body: { split: before } }); await reloadFinance();
+        });
+      } catch (err) { toast('err', 'Could not save', err.message); }
+    });
   }
 
   function openRateEditor() {
@@ -2971,6 +3249,7 @@
     const logo = st.logo ? `<img class="custom" src="${esc(st.logo)}" alt="">` : '<img class="lockup" src="/brand/logo-lockup.png" alt="Yalla Wear">';
     const pcs = sale.items.reduce((t, i) => t + i.qty, 0);
     const noPrices = !!sale.gift_hide_prices;
+    const partPaid = !sale.paid && sale.paid_amount > 0 && sale.balance > 0;
     const title = sale.title || (noPrices ? ['GIFT RECEIPT', 'إيصال هدية'] : ['RECEIPT', 'إيصال بيع']);
     return `<div class="rc ${noPrices ? 'no-prices' : ''}">
       <div class="rc-head">
@@ -3003,12 +3282,14 @@
         <div class="rc-stamp gift">GIFT<span class="ar">هدية</span></div>
         <div class="rc-gift-sum">${pcs} piece${pcs === 1 ? '' : 's'} · <span class="ar">${pcs} قطع</span>${sale.gift_wrap ? '<br>Gift wrapped · <span class="ar">مغلفة كهدية</span>' : ''}</div>
       </div>` : `<div class="rc-sum">
-        <div class="rc-stamp ${sale.paid ? '' : 'unpaid'}">${sale.stamp ? sale.stamp[0] : sale.paid ? 'PAID' : 'NOT PAID'}<span class="ar">${sale.stamp ? sale.stamp[1] : sale.paid ? 'مدفوع' : 'غير مدفوع'}</span></div>
+        <div class="rc-stamp ${sale.paid ? '' : partPaid ? 'part' : 'unpaid'}">${sale.stamp ? sale.stamp[0] : sale.paid ? 'PAID' : partPaid ? 'PART PAID' : 'NOT PAID'}<span class="ar">${sale.stamp ? sale.stamp[1] : sale.paid ? 'مدفوع' : partPaid ? 'مدفوع جزئياً' : 'غير مدفوع'}</span></div>
         <div class="rc-totals">
           <div class="ln"><span>${pcs} piece${pcs === 1 ? '' : 's'} · <span class="ar">قطع</span></span><span>${fmt(sale.subtotal)} ${c}</span></div>
           ${sale.discount ? `<div class="ln"><span>Discount · <span class="ar">خصم</span></span><span>−${fmt(sale.discount)} ${c}</span></div>` : ''}
           ${sale.gift_wrap ? `<div class="ln"><span>Gift wrap · <span class="ar">تغليف هدية</span></span><span>+${fmt(sale.gift_wrap)} ${c}</span></div>` : ''}
           <div class="gr"><div class="lbl">TOTAL<span class="ar">المجموع النهائي</span></div><div class="val">${fmt(sale.total)}<small>${c}</small></div></div>
+          ${partPaid ? `<div class="ln rc-paid"><span>Paid · <span class="ar">المدفوع</span></span><span>${fmt(sale.paid_amount)} ${c}</span></div>
+          <div class="ln rc-left"><span>Left to pay · <span class="ar">المتبقي</span></span><span>${fmt(sale.balance)} ${c}</span></div>` : ''}
         </div>
       </div>`}
       ${sale.gift && sale.gift_message ? `<div class="rc-note rc-gift-msg" dir="auto">🎁 ${esc(sale.gift_message)}</div>` : ''}
@@ -3038,7 +3319,7 @@
   }
   async function makePdf(sale) {
     // updated_at changes on every edit, so an edited sale always gets a fresh PDF, image and link preview
-    const key = `${sale.id}:${sale.updated_at || ''}:${sale.paid}:${sale.cancelled_at || ''}`;
+    const key = `${sale.id}:${sale.updated_at || ''}:${sale.paid}:${sale.paid_amount || 0}:${sale.cancelled_at || ''}`;
     if (S.pdfCache.has(key)) return S.pdfCache.get(key);
     const stage = $('#receipt-stage');
     stage.innerHTML = coverHTML(sale) + receiptHTML(sale);

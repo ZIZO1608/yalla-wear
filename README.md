@@ -49,6 +49,13 @@ The stock and sales tracker for Yalla Wear. You and Zohrab log in from your phon
   - Free pieces and gifts still count their cost. Gift-wrap fees count as money in.
   - Editing a sale keeps the cost it was sold with. Only new lines or a changed print use today's cost.
   - Sales from before costs were added use today's cost and are marked *estimated*. Products with no cost are left out of the profit and named in a warning, so a missing cost never shows up as pure profit.
+- **Part payments.** A new sale can be Paid, Part paid (type what they paid now) or Not paid. Each sale and wholesale order shows its payments, what is left, and an **Add a payment** button with the amount, who got the money (you, Zohrab or shop cash), the date and a note. Lists show "Part paid · X left", and the receipt says PART PAID with Paid and Left to pay. "Not paid" totals everywhere count only what is still owed. Mark as paid pays the rest; Mark as not paid removes the payments. Both, and deleting a payment, have an Undo. Sales that were already paid before this update got one payment from whoever made the sale.
+- **Partners & cash** (on the Finance tab):
+  - **Who holds the money:** each partner's cash and shop cash. It counts payments they got, minus the expenses and stock they paid for, plus money they put in, minus money they took out, plus or minus cash they handed over.
+  - **Hand over cash** records cash one person gives another. **Fix a count** sets what someone really has, and the app saves the difference.
+  - **Profit split** is 50/50 by default; tap Change to set it. Each partner card shows their share of this period's profit, what they put in and took out, and their account: what the business owes them.
+  - **Put in / Take out** for each partner. A restock can also record who paid for the batch: pieces × cost comes out of their cash.
+  - Every money move is listed and can be deleted with an Undo.
 - **Two phones.** Stock syncs between you and Zohrab every 15 seconds, and right away when you reopen the app.
 - **Settings.** Products (edit or restore), alert levels, shop phone and Instagram for the receipt, a custom logo, and **Download backup**.
 

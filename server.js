@@ -178,6 +178,36 @@ insertSetting.run('usd_rate', '');
 insertSetting.run('own_print_cost_front', '');
 insertSetting.run('own_print_cost_front_back', '');
 
+// ---------- payments + partners ----------
+// A sale or wholesale order is paid in one or more payments (deposit, the rest later…). Each payment says who
+// received the money. The old paid flag stays and is kept in step: 1 only when the payments cover the total.
+// cash_moves are the other ways money moves between people: putting money in, taking it out, handing cash
+// over, paying for stock, and fixing a cash count.
+db.exec(`
+CREATE TABLE IF NOT EXISTS payments (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('sale','ws_order')), ref_id INTEGER NOT NULL,
+  amount INTEGER NOT NULL CHECK (amount > 0), received_by TEXT NOT NULL, paid_on TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, created_by TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT);
+CREATE INDEX IF NOT EXISTS idx_payments_ref ON payments(kind, ref_id);
+CREATE TABLE IF NOT EXISTS cash_moves (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('invest','withdraw','transfer','purchase','adjust')),
+  holder TEXT NOT NULL, to_holder TEXT, amount_syp INTEGER NOT NULL,
+  amount INTEGER, currency TEXT, usd_rate INTEGER, on_date TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, created_by TEXT NOT NULL, deleted_at TEXT, deleted_by TEXT);
+CREATE INDEX IF NOT EXISTS idx_cash_moves_day ON cash_moves(on_date);
+`);
+// '' = split equally between the logins
+insertSetting.run('partner_split', '');
+// one time: every sale already marked paid becomes one payment for its total, received by whoever made the sale
+if (!db.prepare("SELECT 1 FROM settings WHERE key = 'payments_seeded'").get()) {
+  db.transaction(() => {
+    db.prepare(`INSERT INTO payments (kind, ref_id, amount, received_by, paid_on, note, created_at, created_by)
+      SELECT 'sale', id, total, created_by, substr(created_at, 1, 10), 'Paid before part payments', created_at, created_by
+      FROM sales WHERE paid = 1 AND total > 0`).run();
+    insertSetting.run('payments_seeded', '1');
+  })();
+}
+
 // ---------- helpers ----------
 const getSettings = () => Object.fromEntries(db.prepare('SELECT key, value FROM settings').all().map((r) => [r.key, r.value]));
 const int = (v, def = 0) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? n : def; };
@@ -321,9 +351,73 @@ function monthStartISO() {
   return new Date(d.getFullYear(), d.getMonth(), 1).toISOString();
 }
 
+// ---- payments ----
+const PAID_SQL = (kind, col) => `(SELECT COALESCE(SUM(amount),0) FROM payments WHERE kind = '${kind}' AND ref_id = ${col} AND deleted_at IS NULL)`;
+const TOTAL_OF = { sale: 'SELECT total FROM sales WHERE id = ?', ws_order: 'SELECT total FROM ws_orders WHERE id = ?' };
+const paymentsOf = (kind, id) => db.prepare(`SELECT id, amount, received_by, paid_on, note, created_at, created_by FROM payments
+  WHERE kind = ? AND ref_id = ? AND deleted_at IS NULL ORDER BY paid_on, id`).all(kind, id);
+const paidOf = (kind, id) => db.prepare(`SELECT COALESCE(SUM(amount),0) n FROM payments WHERE kind = ? AND ref_id = ? AND deleted_at IS NULL`).get(kind, id).n;
+// keeps the old paid flag in step with the payments
+function syncPaid(kind, id) {
+  const row = db.prepare(TOTAL_OF[kind]).get(id);
+  if (!row) return;
+  const full = row.total <= 0 || paidOf(kind, id) >= row.total ? 1 : 0;
+  db.prepare(`UPDATE ${kind === 'sale' ? 'sales' : 'ws_orders'} SET paid = ? WHERE id = ?`).run(full, id);
+}
+const holderOk = (h) => h === 'shop' || !!USERS[h];
+function addPayment({ kind, refId, amount, receivedBy, paidOn, note = '', user }) {
+  if (!TOTAL_OF[kind] || !db.prepare(TOTAL_OF[kind]).get(refId)) throw new HttpError(404, 'Not found');
+  if (!(amount > 0)) throw new HttpError(400, 'Type the amount');
+  const who = String(receivedBy || user).toLowerCase();
+  if (!holderOk(who)) throw new HttpError(400, 'Pick who got the money');
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(paidOn || '') ? paidOn : localDay();
+  const id = db.prepare(`INSERT INTO payments (kind, ref_id, amount, received_by, paid_on, note, created_at, created_by) VALUES (?,?,?,?,?,?,?,?)`)
+    .run(kind, refId, amount, who, day, String(note).trim().slice(0, 200), nowISO(), user).lastInsertRowid;
+  syncPaid(kind, refId);
+  return id;
+}
+// pays whatever is left (used by "mark as paid"); returns the new payment id or null
+function payRest(kind, id, user, receivedBy) {
+  const row = db.prepare(TOTAL_OF[kind]).get(id);
+  const left = row ? row.total - paidOf(kind, id) : 0;
+  if (left > 0) return addPayment({ kind, refId: id, amount: left, receivedBy: receivedBy || user, user });
+  syncPaid(kind, id);
+  return null;
+}
+// "mark as not paid": removes every payment (kept, so Undo can bring them back); returns their ids
+function clearPayments(kind, id, user) {
+  const ids = db.prepare('SELECT id FROM payments WHERE kind = ? AND ref_id = ? AND deleted_at IS NULL').all(kind, id).map((r) => r.id);
+  if (ids.length) db.prepare(`UPDATE payments SET deleted_at = ?, deleted_by = ? WHERE id IN (${ids.map(() => '?').join(',')})`).run(nowISO(), user, ...ids);
+  syncPaid(kind, id);
+  return ids;
+}
+// what the New sale / edit forms send: paid (all), paid_amount (a part now), or not paid
+function applyPaidChoice(kind, id, b, user, { editing = false } = {}) {
+  const part = int(b.paid_amount, 0);
+  if (!editing && part > 0) {
+    const row = db.prepare(TOTAL_OF[kind]).get(id);
+    if (part >= row.total) return payRest(kind, id, user, b.received_by);
+    return addPayment({ kind, refId: id, amount: part, receivedBy: b.received_by, user });
+  }
+  if (b.paid === false || b.paid === 0) {
+    // editing a part-paid sale with the switch off keeps its payments; switching a fully paid one off clears them
+    if (editing) {
+      const row = db.prepare(TOTAL_OF[kind]).get(id);
+      if (paidOf(kind, id) >= row.total && row.total > 0) clearPayments(kind, id, user);
+      else syncPaid(kind, id);
+    }
+    return null;
+  }
+  if (b.paid == null && editing) { syncPaid(kind, id); return null; }
+  return payRest(kind, id, user, b.received_by);
+}
+
 function saleWithItems(id) {
   const sale = db.prepare('SELECT * FROM sales WHERE id = ?').get(id);
   if (!sale) return null;
+  sale.payments = paymentsOf('sale', id);
+  sale.paid_amount = sale.payments.reduce((t, x) => t + x.amount, 0);
+  sale.balance = sale.total - sale.paid_amount;
   sale.items = db.prepare(`SELECT id, product_id, color_id, size_id, qty, unit_price, print_type, print_price, line_total, free,
       product_name product, product_name_ar product_ar, color_name color, color_name_ar color_ar, color_hex hex, size_name size
     FROM sale_items WHERE sale_id = ? ORDER BY id`).all(id);
@@ -343,11 +437,12 @@ function buildState() {
     WHERE cancelled_at IS NULL AND created_at >= ?`).get(since);
   const monthPieces = db.prepare(`SELECT COALESCE(SUM(i.qty),0) n FROM sale_items i JOIN sales s ON s.id = i.sale_id
     WHERE s.cancelled_at IS NULL AND s.created_at >= ?`).get(since).n;
-  const unpaid = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(total),0) amount FROM sales WHERE cancelled_at IS NULL AND paid = 0`).get();
-  // money box on the dashboard: what came in this month vs what is still owed
-  const monthPaid = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(total),0) amount FROM sales
-    WHERE cancelled_at IS NULL AND paid = 1 AND created_at >= ?`).get(since);
-  const unpaidOldest = db.prepare(`SELECT id, customer_name, total, created_at FROM sales
+  // "not paid" is what is still left to pay (a part-paid sale only counts its balance)
+  const unpaid = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(total - ${PAID_SQL('sale', 'sales.id')}),0) amount FROM sales WHERE cancelled_at IS NULL AND paid = 0`).get();
+  // money box on the dashboard: what came in for this month's sales vs what is still owed
+  const monthPaid = db.prepare(`SELECT COALESCE(SUM(paid),0) n, COALESCE(SUM(${PAID_SQL('sale', 'sales.id')}),0) amount FROM sales
+    WHERE cancelled_at IS NULL AND created_at >= ?`).get(since);
+  const unpaidOldest = db.prepare(`SELECT id, customer_name, total - ${PAID_SQL('sale', 'sales.id')} total, created_at FROM sales
     WHERE cancelled_at IS NULL AND paid = 0 ORDER BY created_at ASC, id ASC LIMIT 3`).all();
   const best = db.prepare(`SELECT i.product_name product, i.color_name color, i.color_hex hex, i.size_name size, SUM(i.qty) n
     FROM sale_items i JOIN sales x ON x.id = i.sale_id WHERE x.cancelled_at IS NULL AND x.created_at >= ?
@@ -572,6 +667,7 @@ app.post('/api/sales', auth, (req, res, next) => {
         m.subtotal, m.discount, m.total, b.paid === false ? 0 : 1, str(b.note, 300), clientId,
         gift.gift, gift.gift_to, gift.gift_message, gift.gift_hide_prices, gift.gift_wrap, now).lastInsertRowid;
       moveSaleStock(piecesByKey(lines), saleId, req.user, now);
+      applyPaidChoice('sale', saleId, b, req.user);
       for (const l of lines) insertSaleLine(saleId, l);
       return saleId;
     })();
@@ -612,6 +708,7 @@ app.put('/api/sales/:id', auth, (req, res, next) => {
           paid=?, note=?, gift=?, gift_to=?, gift_message=?, gift_hide_prices=?, gift_wrap=?, updated_at=? WHERE id=?`)
         .run(customer, phone, instagram, clientId, m.subtotal, m.discount, m.total, b.paid === false ? 0 : 1, str(b.note, 300),
           gift.gift, gift.gift_to, gift.gift_message, gift.gift_hide_prices, gift.gift_wrap, now, id);
+      applyPaidChoice('sale', id, b, req.user, { editing: true });
     })();
     fire('saleChanged', id, req.user);
     res.json({ sale: saleWithItems(id), state: buildState() });
@@ -730,11 +827,56 @@ app.post('/api/sales/:id/delivered', auth, (req, res) => {
   res.json({ sale: saleWithItems(id), state: buildState() });
 });
 
-app.post('/api/sales/:id/paid', auth, (req, res) => {
-  const id = int(req.params.id);
-  const r = db.prepare('UPDATE sales SET paid = ?, updated_at = ? WHERE id = ?').run(req.body.paid ? 1 : 0, nowISO(), id);
-  if (!r.changes) return res.status(404).json({ error: 'Sale not found' });
-  res.json({ sale: saleWithItems(id), state: buildState() });
+// mark as paid = pay what is left; mark as not paid = take the payments off. The answer says what changed, for Undo.
+app.post('/api/sales/:id/paid', auth, (req, res, next) => {
+  try {
+    const id = int(req.params.id);
+    if (!db.prepare('SELECT 1 FROM sales WHERE id = ?').get(id)) throw new HttpError(404, 'Sale not found');
+    const change = db.transaction(() => (req.body.paid
+      ? { added: payRest('sale', id, req.user, req.body.received_by) }
+      : { removed: clearPayments('sale', id, req.user) }))();
+    db.prepare('UPDATE sales SET updated_at = ? WHERE id = ?').run(nowISO(), id);
+    fire('saleChanged', id, req.user);
+    res.json({ sale: saleWithItems(id), state: buildState(), change });
+  } catch (e) { next(e); }
+});
+
+// ---- payments (sales and wholesale orders) ----
+const paymentAnswer = (kind, refId) => {
+  if (kind === 'sale') {
+    db.prepare('UPDATE sales SET updated_at = ? WHERE id = ?').run(nowISO(), refId);
+    return { sale: saleWithItems(refId), state: buildState() };
+  }
+  db.prepare('UPDATE ws_orders SET updated_at = ? WHERE id = ?').run(nowISO(), refId);
+  return { order: hooks.wsOrderFull ? hooks.wsOrderFull(refId) : null, state: buildState() };
+};
+app.post('/api/payments', auth, (req, res, next) => {
+  try {
+    const b = req.body || {};
+    const kind = b.kind === 'ws_order' ? 'ws_order' : 'sale';
+    const refId = int(b.ref_id);
+    const id = db.transaction(() => addPayment({ kind, refId, amount: int(b.amount, 0), receivedBy: b.received_by, paidOn: b.paid_on, note: b.note, user: req.user }))();
+    fire(kind === 'sale' ? 'saleChanged' : 'wsOrderChanged', refId, req.user);
+    res.json({ ...paymentAnswer(kind, refId), payment_id: id });
+  } catch (e) { next(e); }
+});
+// deleted: false brings payments back (Undo); ids lets Undo restore several at once
+app.post('/api/payments/delete', auth, (req, res, next) => {
+  try {
+    const ids = (Array.isArray(req.body.ids) ? req.body.ids : []).map((x) => int(x)).filter(Boolean);
+    if (!ids.length) throw new HttpError(400, 'Nothing to change');
+    const del = req.body.deleted !== false;
+    const rows = db.prepare(`SELECT DISTINCT kind, ref_id FROM payments WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids);
+    if (!rows.length) throw new HttpError(404, 'Payment not found');
+    if (rows.length > 1) throw new HttpError(400, 'Those payments belong to different orders');
+    db.transaction(() => {
+      db.prepare(`UPDATE payments SET deleted_at = ?, deleted_by = ? WHERE id IN (${ids.map(() => '?').join(',')})`)
+        .run(del ? nowISO() : null, del ? req.user : null, ...ids);
+      syncPaid(rows[0].kind, rows[0].ref_id);
+    })();
+    fire(rows[0].kind === 'sale' ? 'saleChanged' : 'wsOrderChanged', rows[0].ref_id, req.user);
+    res.json(paymentAnswer(rows[0].kind, rows[0].ref_id));
+  } catch (e) { next(e); }
 });
 
 // ---- stock ----
@@ -750,6 +892,9 @@ app.post('/api/restock', auth, (req, res, next) => {
     const rate = costCur === 'USD' && costAmount != null ? int(b.usd_rate, 0) : 0;
     if (costCur === 'USD' && costAmount != null && rate <= 0) throw new HttpError(400, 'Type the dollar rate for this batch');
     const unitCost = costAmount == null ? null : toSyp(costAmount, costCur, rate);
+    const paidBy = b.paid_by && b.paid_by !== 'none' ? String(b.paid_by).toLowerCase() : null;
+    if (paidBy && unitCost == null) throw new HttpError(400, 'Type the cost per piece, so the app knows how much was paid');
+    let purchaseId = null;
     const now = nowISO();
     db.transaction(() => {
       ensureStockRows();
@@ -780,8 +925,14 @@ app.post('/api/restock', auth, (req, res, next) => {
         }
       }
       if (rate) db.prepare("UPDATE settings SET value = ? WHERE key = 'usd_rate'").run(String(rate));
+      // who paid for the batch: their cash goes down by pieces × cost
+      if (paidBy) {
+        const pcs = items.reduce((t, it) => t + int(it.qty), 0);
+        purchaseId = insertCashMove({ kind: 'purchase', holder: paidBy, amount: unitCost * pcs, currency: 'SYP',
+          note: `Stock: ${pcs} pcs × ${unitCost.toLocaleString('en-US')}${b.note ? ' · ' + String(b.note).slice(0, 80) : ''}` }, req.user);
+      }
     })();
-    res.json({ state: buildState() });
+    res.json({ state: buildState(), purchase_id: purchaseId });
   } catch (e) { next(e); }
 });
 
@@ -893,7 +1044,7 @@ function financeReport(from, to) {
   };
 
   // shop sales. Free lines and gifts bring no money but their pieces still cost you.
-  const sales = db.prepare(`SELECT id, subtotal, discount, total, paid, gift_wrap FROM sales
+  const sales = db.prepare(`SELECT id, subtotal, discount, total, paid, gift_wrap, total - ${PAID_SQL('sale', 'sales.id')} balance FROM sales
     WHERE cancelled_at IS NULL AND created_at >= ? AND created_at < ?`).all(start, end);
   const saleById = new Map(sales.map((s) => [s.id, s]));
   for (const l of db.prepare(`SELECT i.* FROM sale_items i JOIN sales s ON s.id = i.sale_id
@@ -906,7 +1057,8 @@ function financeReport(from, to) {
   const giftWrap = sales.reduce((t, s) => t + (s.gift_wrap || 0), 0);
 
   // wholesale orders (accepted and later). Their lines have no saved cost, so today's cost is used (estimated).
-  const orders = db.prepare(`SELECT id, subtotal, total, paid FROM ws_orders WHERE status IN ${WS_LIVE} AND created_at >= ? AND created_at < ?`).all(start, end);
+  const orders = db.prepare(`SELECT id, subtotal, total, paid, total - ${PAID_SQL('ws_order', 'ws_orders.id')} balance FROM ws_orders
+    WHERE status IN ${WS_LIVE} AND created_at >= ? AND created_at < ?`).all(start, end);
   const orderById = new Map(orders.map((o) => [o.id, o]));
   for (const l of db.prepare(`SELECT i.* FROM ws_order_items i JOIN ws_orders o ON o.id = i.order_id
     WHERE o.status IN ${WS_LIVE} AND o.created_at >= ? AND o.created_at < ?`).all(start, end)) {
@@ -953,15 +1105,15 @@ function financeReport(from, to) {
     .map((r) => ({ ...r, last_sold: r.last_sold || null }))
     .filter((r) => !r.last_sold || r.last_sold < new Date(Date.now() - 30 * 864e5).toISOString())
     .sort((a, b) => b.qty - a.qty).slice(0, 8);
-  const owed = db.prepare('SELECT COUNT(*) n, COALESCE(SUM(total),0) amount FROM sales WHERE cancelled_at IS NULL AND paid = 0').get();
-  const wsOwed = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(total),0) amount FROM ws_orders WHERE status IN ${WS_LIVE} AND paid = 0`).get();
+  const owed = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(total - ${PAID_SQL('sale', 'sales.id')}),0) amount FROM sales WHERE cancelled_at IS NULL AND paid = 0`).get();
+  const wsOwed = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(total - ${PAID_SQL('ws_order', 'ws_orders.id')}),0) amount FROM ws_orders WHERE status IN ${WS_LIVE} AND paid = 0`).get();
 
   return {
     from, to, usd_rate: rate,
     sales_count: sales.length, ws_orders_count: orders.length, pieces, revenue,
     shop_revenue: shopRevenue, wholesale_revenue: wsRevenue, gift_wrap: giftWrap,
     discounts: sales.reduce((t, s) => t + s.discount, 0),
-    unpaid_in_range: sales.filter((s) => !s.paid).reduce((t, s) => t + s.total, 0) + orders.filter((o) => !o.paid).reduce((t, o) => t + o.total, 0),
+    unpaid_in_range: sales.filter((s) => !s.paid).reduce((t, s) => t + Math.max(0, s.balance), 0) + orders.filter((o) => !o.paid).reduce((t, o) => t + Math.max(0, o.balance), 0),
     costed_revenue: costedRevenue, cogs, cogs_estimated: cogsEstimated, missing_cost_pieces: missingPieces,
     own_print_cost_missing: (ownCost.front == null || ownCost.front_back == null) && (byProduct.get('own')?.missing_pieces || 0) > 0,
     gross_profit: gross, expenses_total: expensesTotal, net_profit: gross - expensesTotal,
@@ -984,7 +1136,101 @@ app.get('/api/finance', auth, (req, res, next) => {
     const from = DAY_RE.test(req.query.from) ? req.query.from : today.slice(0, 8) + '01';
     const to = DAY_RE.test(req.query.to) ? req.query.to : today;
     if (from > to) throw new HttpError(400, 'The start date is after the end date');
-    res.json(financeReport(from, to));
+    const f = financeReport(from, to);
+    // each partner's share is worked out on the profit of all time, and on this period's for the card
+    f.partners = partnersReport(f.net_profit, financeReport('2000-01-01', today).net_profit);
+    res.json(f);
+  } catch (e) { next(e); }
+});
+
+// ---- partners + who holds the money ----
+const TEAM = Object.keys(USERS);
+const HOLDERS = [...TEAM, 'shop'];
+function partnerSplit() {
+  let raw = {};
+  try { raw = JSON.parse(getSettings().partner_split || '{}') || {}; } catch { raw = {}; }
+  const split = Object.fromEntries(TEAM.map((u) => [u, Number(raw[u]) || 0]));
+  const sum = Object.values(split).reduce((a, b) => a + b, 0);
+  if (sum !== 100) { const each = 100 / TEAM.length; for (const u of TEAM) split[u] = each; } // not set → equal
+  return split;
+}
+function partnersReport(netRange, netAll) {
+  const cash = Object.fromEntries(HOLDERS.map((h) => [h, 0]));
+  const add = (h, v) => { if (!(h in cash)) cash[h] = 0; cash[h] += v; };
+  for (const r of db.prepare('SELECT received_by h, SUM(amount) v FROM payments WHERE deleted_at IS NULL GROUP BY received_by').all()) add(r.h, r.v);
+  for (const r of db.prepare('SELECT paid_by h, SUM(amount_syp) v FROM expenses WHERE deleted_at IS NULL GROUP BY paid_by').all()) add(r.h, -r.v);
+  const put = {}, took = {};
+  for (const m of db.prepare('SELECT * FROM cash_moves WHERE deleted_at IS NULL').all()) {
+    if (m.kind === 'invest') { add(m.holder, m.amount_syp); put[m.holder] = (put[m.holder] || 0) + m.amount_syp; }
+    else if (m.kind === 'withdraw') { add(m.holder, -m.amount_syp); took[m.holder] = (took[m.holder] || 0) + m.amount_syp; }
+    else if (m.kind === 'transfer') { add(m.holder, -m.amount_syp); add(m.to_holder, m.amount_syp); }
+    else if (m.kind === 'purchase') add(m.holder, -m.amount_syp);
+    else if (m.kind === 'adjust') add(m.holder, m.amount_syp);
+  }
+  const split = partnerSplit();
+  const partners = TEAM.map((u) => {
+    const shareAll = Math.round((netAll * split[u]) / 100);
+    return { who: u, pct: split[u], put_in: put[u] || 0, took_out: took[u] || 0,
+      share_period: Math.round((netRange * split[u]) / 100), share_all: shareAll,
+      // what the business owes this partner: money they put in + their share of all profit − what they took out
+      account: (put[u] || 0) + shareAll - (took[u] || 0), holds: cash[u] || 0 };
+  });
+  const moves = db.prepare('SELECT * FROM cash_moves WHERE deleted_at IS NULL ORDER BY on_date DESC, id DESC LIMIT 30').all();
+  return { split, partners, cash: HOLDERS.map((h) => ({ who: h, amount: cash[h] || 0 })), cash_total: Object.values(cash).reduce((a, b) => a + b, 0), net_all: netAll, moves };
+}
+const cashOf = (h) => partnersReport(0, 0).cash.find((c) => c.who === h)?.amount || 0;
+
+app.put('/api/partners/split', auth, (req, res, next) => {
+  try {
+    const raw = req.body.split || {};
+    const split = Object.fromEntries(TEAM.map((u) => [u, Math.round(Number(raw[u]) || 0)]));
+    if (Object.values(split).some((v) => v < 0)) throw new HttpError(400, 'A share cannot be below 0');
+    if (Object.values(split).reduce((a, b) => a + b, 0) !== 100) throw new HttpError(400, 'The shares must add up to 100%');
+    db.prepare("UPDATE settings SET value = ? WHERE key = 'partner_split'").run(JSON.stringify(split));
+    res.json({ ok: true, state: buildState() });
+  } catch (e) { next(e); }
+});
+
+// kind: invest (put money in), withdraw (take money out), transfer (hand cash to someone), purchase (paid for stock),
+// adjust (fix a count: actual = what they really hold now)
+function insertCashMove(b, user) {
+  const kind = ['invest', 'withdraw', 'transfer', 'purchase', 'adjust'].includes(b.kind) ? b.kind : null;
+  if (!kind) throw new HttpError(400, 'Unknown money move');
+  const holder = String(b.holder || user).toLowerCase();
+  if (!HOLDERS.includes(holder)) throw new HttpError(400, 'Pick whose money it is');
+  if (['invest', 'withdraw'].includes(kind) && holder === 'shop') throw new HttpError(400, 'Pick which partner');
+  const toHolder = kind === 'transfer' ? String(b.to_holder || '').toLowerCase() : null;
+  if (kind === 'transfer' && (!HOLDERS.includes(toHolder) || toHolder === holder)) throw new HttpError(400, 'Pick who gets the cash');
+  const day = DAY_RE.test(b.on_date || '') ? b.on_date : localDay();
+  let amountSyp, amount = null, currency = null, rate = null;
+  if (kind === 'adjust') {
+    const actual = int(b.actual, -1);
+    if (actual < 0) throw new HttpError(400, 'Type how much cash there really is');
+    amountSyp = actual - cashOf(holder);
+    if (amountSyp === 0) throw new HttpError(400, 'That is already the count — nothing to fix');
+  } else {
+    currency = currencyOf(b.currency);
+    amount = int(b.amount, 0);
+    if (amount <= 0) throw new HttpError(400, 'Type the amount');
+    rate = currency === 'USD' ? int(b.usd_rate, 0) : null;
+    if (currency === 'USD' && !(rate > 0)) throw new HttpError(400, 'Type the dollar rate');
+    amountSyp = toSyp(amount, currency, rate);
+  }
+  return db.prepare(`INSERT INTO cash_moves (kind, holder, to_holder, amount_syp, amount, currency, usd_rate, on_date, note, created_at, created_by)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(kind, holder, toHolder, amountSyp, amount, currency, rate, day, String(b.note || '').trim().slice(0, 200), nowISO(), user).lastInsertRowid;
+}
+app.post('/api/cash-moves', auth, (req, res, next) => {
+  try {
+    const id = db.transaction(() => insertCashMove(req.body || {}, req.user))();
+    res.json({ move: db.prepare('SELECT * FROM cash_moves WHERE id = ?').get(id) });
+  } catch (e) { next(e); }
+});
+app.post('/api/cash-moves/:id/delete', auth, (req, res, next) => {
+  try {
+    const del = req.body?.deleted !== false;
+    const r = db.prepare('UPDATE cash_moves SET deleted_at = ?, deleted_by = ? WHERE id = ?').run(del ? nowISO() : null, del ? req.user : null, int(req.params.id));
+    if (!r.changes) throw new HttpError(404, 'Not found');
+    res.json({ ok: true });
   } catch (e) { next(e); }
 });
 
@@ -1086,7 +1332,7 @@ app.post('/api/sales/:id/receipt', auth, (req, res, next) => {
 const CLIENT_STATS = `SELECT c.id, c.name, c.phone, c.instagram, c.note, c.created_at, c.created_by, c.updated_at,
     COUNT(s.id) orders, COALESCE(SUM(s.total), 0) spent,
     COALESCE(SUM(CASE WHEN s.paid = 0 THEN 1 ELSE 0 END), 0) unpaid_count,
-    COALESCE(SUM(CASE WHEN s.paid = 0 THEN s.total ELSE 0 END), 0) unpaid_amount,
+    COALESCE(SUM(CASE WHEN s.paid = 0 THEN s.total - ${PAID_SQL('sale', 's.id')} ELSE 0 END), 0) unpaid_amount,
     MAX(s.created_at) last_order_at
   FROM clients c LEFT JOIN sales s ON s.client_id = c.id AND s.cancelled_at IS NULL`;
 const clientById = (id) => db.prepare(`${CLIENT_STATS} WHERE c.id = ? GROUP BY c.id`).get(id);
@@ -1214,14 +1460,14 @@ app.put('/api/settings', auth, (req, res, next) => {
 app.get('/api/export/sales.csv', auth, (req, res) => {
   const rows = db.prepare(`SELECT s.id, s.created_at, s.created_by, s.customer_name, s.customer_phone, s.customer_instagram,
     i.product_name, i.color_name, i.size_name, i.qty, i.unit_price, i.print_type, i.print_price, i.line_total,
-    s.discount, s.total, s.paid, s.cancelled_at, s.note, s.gift, s.gift_to, s.gift_wrap, i.free
+    s.discount, s.total, s.paid, s.cancelled_at, s.note, s.gift, s.gift_to, s.gift_wrap, i.free, ${PAID_SQL('sale', 's.id')} paid_amount
     FROM sales s JOIN sale_items i ON i.sale_id = s.id ORDER BY s.id, i.id`).all();
   const esc = (v) => { const t = v == null ? '' : String(v); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
-  const head = ['invoice', 'date', 'by', 'client', 'phone', 'instagram', 'product', 'color', 'size', 'qty', 'unit_price', 'print', 'print_price', 'line_total', 'sale_discount', 'sale_total', 'paid', 'cancelled', 'note', 'gift', 'gift_for', 'gift_wrap', 'free_item'];
+  const head = ['invoice', 'date', 'by', 'client', 'phone', 'instagram', 'product', 'color', 'size', 'qty', 'unit_price', 'print', 'print_price', 'line_total', 'sale_discount', 'sale_total', 'paid', 'cancelled', 'note', 'gift', 'gift_for', 'gift_wrap', 'free_item', 'sale_paid_so_far', 'sale_left_to_pay'];
   const body = rows.map((r) => [
     'YW-' + String(r.id).padStart(4, '0'), r.created_at, r.created_by, r.customer_name, r.customer_phone, r.customer_instagram ? '@' + r.customer_instagram : '',
     r.product_name, r.color_name, r.size_name, r.qty, r.unit_price, r.print_type, r.print_price, r.line_total, r.discount, r.total,
-    r.paid ? 'yes' : 'no', r.cancelled_at ? 'yes' : '', r.note, r.gift ? 'yes' : '', r.gift_to, r.gift_wrap || '', r.free ? 'yes' : '',
+    r.paid ? 'yes' : r.paid_amount > 0 ? 'part' : 'no', r.cancelled_at ? 'yes' : '', r.note, r.gift ? 'yes' : '', r.gift_to, r.gift_wrap || '', r.free ? 'yes' : '', r.paid_amount, r.cancelled_at ? '' : r.total - r.paid_amount,
   ].map(esc).join(','));
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="yalla-sales.csv"');
@@ -1360,7 +1606,20 @@ ${cancelled ? '<div class="x">This sale was cancelled · <span class="ar">تم �
 // ---- wholesale portal (wholesale.js) + to-do lists and phone notifications (tasks.js) ----
 require('./wholesale')({
   app, db, auth, HttpError, int, str, nowISO, liveLine, printPriceFor, cleanPrint, cleanInstagram, getSettings, RECEIPTS_DIR, loginGuard, buildState, fire, hooks,
+  syncPaid, applyPaidChoice, paymentsOf, PAID_SQL,
 });
+// one time, now that the wholesale tables exist: orders already marked paid become one payment each
+if (!db.prepare("SELECT 1 FROM settings WHERE key = 'payments_seeded_ws'").get()) {
+  db.transaction(() => {
+    const team = Object.keys(USERS);
+    for (const o of db.prepare('SELECT id, total, created_at, created_by FROM ws_orders WHERE paid = 1 AND total > 0').all()) {
+      const who = team.includes(String(o.created_by).toLowerCase()) ? String(o.created_by).toLowerCase() : 'shop';
+      db.prepare(`INSERT INTO payments (kind, ref_id, amount, received_by, paid_on, note, created_at, created_by)
+        VALUES ('ws_order', ?, ?, ?, ?, 'Paid before part payments', ?, ?)`).run(o.id, o.total, who, o.created_at.slice(0, 10), o.created_at, o.created_by);
+    }
+    insertSetting.run('payments_seeded_ws', '1');
+  })();
+}
 require('./tasks')({ app, db, auth, HttpError, int, str, nowISO, getSettings, users: Object.keys(USERS), hooks });
 
 app.get('/healthz', (req, res) => { db.prepare('SELECT 1').get(); res.json({ ok: true }); });
