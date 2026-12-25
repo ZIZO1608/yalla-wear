@@ -228,6 +228,17 @@ insertSetting.run('catalog_instagram', ''); // '' = the shop Instagram
 insertSetting.run('catalog_note', '');
 insertSetting.run('catalog_note_ar', '');
 insertSetting.run('catalog_few_left', '1'); // show "only 2 left" when a size is running out
+// orders sent from the catalog: they wait here until someone makes the sale or declines them.
+// items is JSON [{ product_id, color_id, size_id, product, product_ar, color, color_ar, hex, size, print, qty, unit }]
+// sale_id has no foreign key on purpose: deleting a cancelled sale must still work.
+db.exec(`
+CREATE TABLE IF NOT EXISTS shop_orders (
+  id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+  lang TEXT NOT NULL DEFAULT 'en', channel TEXT NOT NULL DEFAULT 'wa', items TEXT NOT NULL, total INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'new', sale_id INTEGER, handled_at TEXT, handled_by TEXT);
+CREATE INDEX IF NOT EXISTS idx_shop_orders_status ON shop_orders(status, created_at);
+`);
+insertSetting.run('catalog_hold_hours', '24'); // a new catalog order keeps its pieces off the catalog this long (0 = don't hold)
 // one time: every sale already marked paid becomes one payment for its total, received by whoever made the sale
 if (!db.prepare("SELECT 1 FROM settings WHERE key = 'payments_seeded'").get()) {
   db.transaction(() => {
@@ -490,6 +501,7 @@ function buildState() {
       month_paid_count: monthPaid.n, month_paid_amount: monthPaid.amount, unpaid_oldest: unpaidOldest,
       ws_pending: db.prepare("SELECT COUNT(*) n FROM ws_orders WHERE status = 'pending'").get().n,
       restock_now: restockPlan().items.filter((i) => i.urgency === 'now').length,
+      shop_orders_new: db.prepare("SELECT COUNT(*) n FROM shop_orders WHERE status = 'new'").get().n,
       // per person; '' = the whole team (orders to prepare and deliver)
       tasks_open: Object.fromEntries(db.prepare("SELECT assignee, COUNT(*) n FROM tasks WHERE status = 'open' GROUP BY assignee").all().map((r) => [r.assignee, r.n])),
     },
@@ -770,7 +782,14 @@ app.post('/api/sales', auth, (req, res, next) => {
     const b = req.body || {};
     const customer = str(b.customer_name, 60);
     if (!customer) throw new HttpError(400, 'Client name is required');
+    const shopOrderId = b.shop_order_id ? int(b.shop_order_id) : null;
     const id = db.transaction(() => {
+      // a sale made from a catalog order closes that order (once: two phones can't both turn it into a sale)
+      if (shopOrderId) {
+        const so = db.prepare('SELECT status FROM shop_orders WHERE id = ?').get(shopOrderId);
+        if (!so) throw new HttpError(404, 'That catalog order is gone');
+        if (so.status !== 'new') throw new HttpError(409, so.status === 'done' ? 'That catalog order already has a sale' : 'That catalog order was declined');
+      }
       const lines = buildSaleLines(b.items);
       const gift = giftFields(b);
       const m = saleMoney(lines, b, gift);
@@ -785,6 +804,7 @@ app.post('/api/sales', auth, (req, res, next) => {
       moveSaleStock(piecesByKey(lines), saleId, req.user, now);
       applyPaidChoice('sale', saleId, b, req.user);
       for (const l of lines) insertSaleLine(saleId, l);
+      if (shopOrderId) db.prepare("UPDATE shop_orders SET status = 'done', sale_id = ?, handled_at = ?, handled_by = ? WHERE id = ?").run(saleId, now, req.user, shopOrderId);
       return saleId;
     })();
     fire('saleChanged', id, req.user, { isNew: true });
@@ -1570,7 +1590,7 @@ app.get('/api/restock-plan', auth, (req, res) => res.json(restockPlan()));
 app.put('/api/settings', auth, (req, res, next) => {
   try {
     // usd_rate and own_print_cost_*: 0 means not set
-    const numeric = ['low_threshold', 'high_threshold', 'gift_wrap_price', 'ws_own_front', 'ws_own_front_back', 'usd_rate', 'own_print_cost_front', 'own_print_cost_front_back', 'owed_remind_days', 'restock_cover_days', 'restock_lead_days'];
+    const numeric = ['low_threshold', 'high_threshold', 'gift_wrap_price', 'ws_own_front', 'ws_own_front_back', 'usd_rate', 'own_print_cost_front', 'own_print_cost_front_back', 'owed_remind_days', 'restock_cover_days', 'restock_lead_days', 'catalog_hold_hours'];
     const text = ['currency', 'shop_phone', 'shop_instagram', 'receipt_note', 'logo', 'ws_welcome', 'ws_show_stock', 'design_user', 'print_user', 'design_phone', 'print_phone',
       'catalog_on', 'catalog_phone', 'catalog_instagram', 'catalog_note', 'catalog_note_ar', 'catalog_few_left'];
     const up = db.prepare('UPDATE settings SET value = ? WHERE key = ?');
@@ -1649,6 +1669,7 @@ function shopData() {
   const low = Math.max(0, int(st.low_threshold, 1));
   const few = st.catalog_few_left !== '0';
   const photos = db.prepare('SELECT product_id, color_id, file FROM product_photos ORDER BY sort, id').all();
+  const held = heldPieces();
   const products = [];
   for (const p of db.prepare(`SELECT id, name, name_ar, price, printable, print_front, print_front_back, description, description_ar
       FROM products WHERE archived = 0 AND catalog = 1 ORDER BY sort, id`).all()) {
@@ -1659,8 +1680,10 @@ function shopData() {
     const stock = {};
     let inStock = 0;
     for (const r of db.prepare('SELECT st.color_id, st.size_id, st.qty FROM stock st JOIN colors c ON c.id = st.color_id WHERE c.product_id = ?').all(p.id)) {
-      (stock[r.color_id] ||= {})[r.size_id] = r.qty <= 0 ? 0 : few && r.qty <= low ? r.qty : -1;
-      if (r.qty > 0 && colors.some((c) => c.id === r.color_id) && sizes.some((z) => z.id === r.size_id)) inStock++;
+      // pieces waiting in a catalog order are not offered again
+      const q = r.qty - (held[`${r.color_id}:${r.size_id}`] || 0);
+      (stock[r.color_id] ||= {})[r.size_id] = q <= 0 ? 0 : few && q <= low ? q : -1;
+      if (q > 0 && colors.some((c) => c.id === r.color_id) && sizes.some((z) => z.id === r.size_id)) inStock++;
     }
     products.push({ ...p, printable: !!p.printable, colors, sizes, stock, sold_out: !inStock,
       photos: photos.filter((x) => x.product_id === p.id).map((x) => ({ url: photoUrl(x.file), color_id: x.color_id })) });
@@ -1682,6 +1705,113 @@ app.post('/api/shop/hit', (req, res) => {
   if (kind) db.prepare('INSERT INTO shop_hits (day, kind, n) VALUES (?, ?, 1) ON CONFLICT (day, kind) DO UPDATE SET n = n + 1').run(localDay(), kind);
   res.json({ ok: true });
 });
+
+// ---- catalog orders ----
+// A client's bag becomes an order here before WhatsApp opens. Its pieces are held (kept off the catalog)
+// for catalog_hold_hours, so two clients can't both order the last one. Real stock only moves when
+// someone makes the sale in the app; declining frees the pieces.
+const holdCutoff = () => new Date(Date.now() - Math.max(0, int(getSettings().catalog_hold_hours, 24)) * 3600 * 1000).toISOString();
+function heldPieces(exceptId = 0) {
+  const out = {};
+  for (const o of db.prepare("SELECT items FROM shop_orders WHERE status = 'new' AND created_at >= ? AND id != ?").all(holdCutoff(), exceptId)) {
+    for (const it of JSON.parse(o.items)) { const k = `${it.color_id}:${it.size_id}`; out[k] = (out[k] || 0) + it.qty; }
+  }
+  return out;
+}
+const orderCode = (id) => `C${id}`;
+const orderTries = new Map(); // ip → times of recent orders
+app.post('/api/shop/order', (req, res, next) => {
+  try {
+    if (getSettings().catalog_on === '0') throw new HttpError(404, 'The catalog is closed');
+    const ip = req.ip || 'unknown', t0 = Date.now();
+    const recent = (orderTries.get(ip) || []).filter((x) => t0 - x < 3600 * 1000);
+    if (recent.length >= 8) throw new HttpError(429, 'Too many orders from this phone — message us on WhatsApp');
+    if (db.prepare("SELECT COUNT(*) n FROM shop_orders WHERE status = 'new'").get().n >= 300) throw new HttpError(429, 'We have too many orders waiting — message us on WhatsApp');
+    const b = req.body || {};
+    const name = str(b.name, 60), phone = str(b.phone, 30), digits = phone.replace(/\D/g, '');
+    if (!name) throw new HttpError(400, 'Your name is missing');
+    if (digits.length < 7 || digits.length > 15) throw new HttpError(400, 'Check your phone number');
+    const raw = Array.isArray(b.items) ? b.items : [];
+    if (!raw.length || raw.length > 20) throw new HttpError(400, 'Your bag is empty');
+    const order = db.transaction(() => {
+      const held = heldPieces();
+      const want = {};
+      const lines = raw.map((it) => {
+        const qty = int(it.qty);
+        if (qty < 1 || qty > 50) throw new HttpError(400, 'Check the quantities');
+        const cid = int(it.color_id), sid = int(it.size_id);
+        const v = db.prepare(`SELECT st.qty have, p.id product_id, p.name product, p.name_ar product_ar, p.price, p.printable, p.print_front, p.print_front_back,
+            p.catalog, p.archived pa, c.name color, c.name_ar color_ar, c.hex, c.archived ca, s.name size, s.archived sa, s.product_id s_pid
+          FROM stock st JOIN colors c ON c.id = st.color_id JOIN sizes s ON s.id = st.size_id JOIN products p ON p.id = c.product_id
+          WHERE st.color_id = ? AND st.size_id = ?`).get(cid, sid);
+        if (!v || v.s_pid !== v.product_id || v.ca || v.sa || v.pa || !v.catalog) throw new HttpError(409, 'Something in your bag is not available any more');
+        const print = cleanPrint(v.printable, it.print);
+        want[`${cid}:${sid}`] = (want[`${cid}:${sid}`] || 0) + qty;
+        return { product_id: v.product_id, color_id: cid, size_id: sid, product: v.product, product_ar: v.product_ar, color: v.color, color_ar: v.color_ar,
+          hex: v.hex, size: v.size, print, qty, unit: v.price + printPriceFor(v, print), have: v.have };
+      });
+      for (const l of lines) {
+        const k = `${l.color_id}:${l.size_id}`;
+        if (want[k] > l.have - (held[k] || 0)) throw new HttpError(409, 'Some sizes just sold out — check your bag');
+      }
+      const items = lines.map(({ have, ...l }) => l);
+      const total = items.reduce((a, l) => a + l.unit * l.qty, 0);
+      const id = db.prepare('INSERT INTO shop_orders (created_at, name, phone, note, lang, channel, items, total) VALUES (?,?,?,?,?,?,?,?)')
+        .run(nowISO(), name, phone, str(b.note, 300), b.lang === 'ar' ? 'ar' : 'en', b.channel === 'ig' ? 'ig' : 'wa', JSON.stringify(items), total).lastInsertRowid;
+      return { id, total, pieces: items.reduce((a, l) => a + l.qty, 0) };
+    })();
+    recent.push(t0); orderTries.set(ip, recent);
+    if (orderTries.size > 5000) orderTries.clear();
+    db.prepare('INSERT INTO shop_hits (day, kind, n) VALUES (?, ?, 1) ON CONFLICT (day, kind) DO UPDATE SET n = n + 1').run(localDay(), 'order');
+    if (hooks.notify) {
+      hooks.notify(Object.keys(USERS), { title: `🛍️ New catalog order ${orderCode(order.id)}`,
+        body: `${name} · ${order.pieces} piece${order.pieces === 1 ? '' : 's'} · ${Number(order.total).toLocaleString('en-US')} ${getSettings().currency || 'SYP'} — tap to make the sale`,
+        url: '/?view=orders', tag: `shop-order-${order.id}` }).catch(() => {});
+    }
+    res.json({ id: order.id, code: orderCode(order.id) });
+  } catch (e) { next(e); }
+});
+
+// for the app: each line with what is in stock now
+function shopOrderOut(o, cutoff) {
+  const items = JSON.parse(o.items).map((it) => {
+    const st = db.prepare(`SELECT st.qty, c.archived ca, s.archived sa, p.archived pa FROM stock st JOIN colors c ON c.id = st.color_id
+      JOIN sizes s ON s.id = st.size_id JOIN products p ON p.id = c.product_id WHERE st.color_id = ? AND st.size_id = ?`).get(it.color_id, it.size_id);
+    return { ...it, have: !st || st.ca || st.sa || st.pa ? 0 : st.qty, gone: !st || !!(st.ca || st.sa || st.pa) };
+  });
+  const sale = o.sale_id ? db.prepare('SELECT id, cancelled_at FROM sales WHERE id = ?').get(o.sale_id) : null;
+  return { ...o, code: orderCode(o.id), items, holding: o.status === 'new' && o.created_at >= cutoff,
+    sale: sale ? { id: sale.id, cancelled: !!sale.cancelled_at } : null };
+}
+function shopOrdersList() {
+  const cutoff = holdCutoff();
+  return {
+    open: db.prepare("SELECT * FROM shop_orders WHERE status = 'new' ORDER BY id DESC").all().map((o) => shopOrderOut(o, cutoff)),
+    closed: db.prepare("SELECT * FROM shop_orders WHERE status != 'new' ORDER BY COALESCE(handled_at, created_at) DESC LIMIT 30").all().map((o) => shopOrderOut(o, cutoff)),
+    hold_hours: int(getSettings().catalog_hold_hours, 24),
+  };
+}
+app.get('/api/shop-orders', auth, (req, res) => res.json(shopOrdersList()));
+app.get('/api/shop-orders/:id', auth, (req, res) => {
+  const o = db.prepare('SELECT * FROM shop_orders WHERE id = ?').get(int(req.params.id));
+  if (!o) return res.status(404).json({ error: 'Order not found' });
+  res.json({ order: shopOrderOut(o, holdCutoff()) });
+});
+// declined: false opens it again (Undo)
+app.post('/api/shop-orders/:id/decline', auth, (req, res, next) => {
+  try {
+    const id = int(req.params.id);
+    const o = db.prepare('SELECT status FROM shop_orders WHERE id = ?').get(id);
+    if (!o) throw new HttpError(404, 'Order not found');
+    const decline = (req.body || {}).declined !== false;
+    if (decline && o.status !== 'new') throw new HttpError(409, o.status === 'done' ? 'This order already has a sale' : 'Already declined');
+    if (!decline && o.status !== 'declined') throw new HttpError(409, 'This order is not declined');
+    db.prepare('UPDATE shop_orders SET status = ?, handled_at = ?, handled_by = ? WHERE id = ?')
+      .run(decline ? 'declined' : 'new', decline ? nowISO() : null, decline ? req.user : null, id);
+    res.json({ ...shopOrdersList(), state: buildState() });
+  } catch (e) { next(e); }
+});
+
 app.get('/shop/img/:file', (req, res) => {
   if (!PHOTO_RE.test(req.params.file)) return res.status(404).end();
   const file = path.join(CATALOG_DIR, req.params.file);

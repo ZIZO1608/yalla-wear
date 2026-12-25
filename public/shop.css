@@ -157,6 +157,10 @@ html[dir='rtl'] .lbl { letter-spacing: 0; font-size: 13px; }
 .input:focus { border-color: var(--mint); }
 textarea.input { resize: vertical; min-height: 64px; }
 .done { background: var(--mint-soft); border: 1px solid rgba(192, 219, 198, .35); border-radius: 14px; padding: 12px 14px; margin-top: 14px; font-size: 14px; }
+.done.big { display: grid; gap: 6px; padding: 16px; margin-top: 6px; }
+.done.big b { font-size: 17px; color: var(--mint); }
+.done.big span { color: var(--muted); }
+.done-acts { display: grid; gap: 8px; margin-top: 8px; }
 
 #toast { position: fixed; left: 50%; bottom: 92px; transform: translateX(-50%); z-index: 30; pointer-events: none; }
 #toast div { background: var(--text); color: var(--bg); font-weight: 700; border-radius: 999px; padding: 10px 18px; box-shadow: 0 10px 30px rgba(0, 0, 0, .4); animation: up .25s ease both; white-space: nowrap; font-size: 14px; }

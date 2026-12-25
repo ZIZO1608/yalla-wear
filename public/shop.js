@@ -31,8 +31,11 @@
       pieces: (n) => `${n} piece${n === 1 ? '' : 's'}`, total: 'Total', name: 'Your name', note: 'Note (optional)', notePh: 'Delivery area, a question, a custom design…',
       orderWa: 'Order on WhatsApp', orderIg: 'Order on Instagram', copied: 'Message copied — paste it in our Instagram chat',
       view: 'View bag', remove: 'Remove', nowOut: 'Sold out now', fewer: (n) => `Only ${n} left now`, keep: 'Keep shopping',
-      sent: 'Sent your order? We’ll reply in the chat to confirm it.', clear: 'Clear the bag', noProducts: 'New pieces are coming soon.',
+      noProducts: 'New pieces are coming soon.',
       noContact: 'The shop has no WhatsApp or Instagram set yet.', share: 'Share', linkCopied: 'Link copied',
+      phone: 'Your WhatsApp number', phonePh: '09xx xxx xxx', needName: 'Write your name', needPhone: 'Write your WhatsApp number so we can confirm',
+      sending: 'Sending…', failed: 'Could not send — check your internet and try again', orderIn: (c) => `Order ${c} is in ✓`,
+      orderInSub: 'We’ll reply on WhatsApp to confirm it and arrange delivery.', againWa: 'Open WhatsApp again', againIg: 'Copy message & open Instagram',
     },
     ar: {
       title: 'تسوّق <em>يلا وير</em>', sub: 'اضغط على القطعة لتشوف الألوان والمقاسات. اطلب عالواتساب — منرد بسرعة.',
@@ -43,8 +46,11 @@
       pieces: (n) => `${n} قطعة`, total: 'المجموع', name: 'اسمك', note: 'ملاحظة (اختياري)', notePh: 'منطقة التوصيل، سؤال، تصميم خاص…',
       orderWa: 'اطلب عالواتساب', orderIg: 'اطلب عالإنستغرام', copied: 'انسخت الرسالة — الصقها بمحادثتنا عالإنستغرام',
       view: 'شوف السلة', remove: 'شيل', nowOut: 'خلصت هلق', fewer: (n) => `باقي ${n} بس هلق`, keep: 'كمّل تسوّق',
-      sent: 'بعتت طلبك؟ منرد عليك بالمحادثة لنأكده.', clear: 'فضّي السلة', noProducts: 'قطع جديدة جاية قريباً.',
+      noProducts: 'قطع جديدة جاية قريباً.',
       noContact: 'المتجر ما حط واتساب أو إنستغرام لسا.', share: 'شارك', linkCopied: 'انسخ الرابط',
+      phone: 'رقم الواتساب', phonePh: '09xx xxx xxx', needName: 'اكتب اسمك', needPhone: 'اكتب رقم الواتساب لنأكدلك الطلب',
+      sending: 'عم نبعت…', failed: 'ما انبعت — تأكد من الإنترنت وجرّب كمان مرة', orderIn: (c) => `وصلنا طلبك ${c} ✓`,
+      orderInSub: 'منرد عليك عالواتساب لنأكد الطلب ونرتب التوصيل.', againWa: 'افتح الواتساب كمان مرة', againIg: 'انسخ الرسالة وافتح الإنستغرام',
     },
   };
   let lang = store.get('yw_lang', (navigator.language || '').toLowerCase().startsWith('ar') ? 'ar' : 'en');
@@ -226,24 +232,26 @@
   }
   const bagTotal = () => bagLines().filter((l) => l.max > 0).reduce((t2, l) => t2 + l.unit * Math.min(l.b.qty, l.max), 0);
   const printName = (print) => (print === 'front' ? 'Front print · طباعة أمامية' : print === 'front_back' ? 'Front + back · أمامية وخلفية' : '');
-  function orderMessage(lines, name, note) {
+  function orderMessage(lines, name, note, code, phone) {
     const ok = lines.filter((l) => l.max > 0);
     return [
       'مرحبا يلا وير 👋 Hi Yalla Wear!',
-      'بدي اطلب · I’d like to order:',
+      code ? `طلب رقم · Order ${code}` : 'بدي اطلب · I’d like to order:',
       ...ok.map((l) => { const q = Math.min(l.b.qty, l.max); return `• ${q}× ${l.p.name}${l.p.name_ar ? ` (${l.p.name_ar})` : ''} · ${l.c.name} · ${l.z.name}${l.b.print !== 'none' ? ` · ${printName(l.b.print)}` : ''} — ${money(l.unit * q)}`; }),
       `المجموع · Total: ${money(ok.reduce((a, l) => a + l.unit * Math.min(l.b.qty, l.max), 0))}`,
       ...(name ? [`الاسم · Name: ${name}`] : []),
+      ...(phone ? [`الرقم · Phone: ${phone}`] : []),
       ...(note ? [`ملاحظة · Note: ${note}`] : []),
     ].join('\n');
   }
+  const waUrl = (msg) => `https://wa.me/${waDigits(D.shop.phone)}?text=${encodeURIComponent(msg)}`;
+  const openIg = (msg) => {
+    copy(msg); toast(t('copied'));
+    setTimeout(() => window.open(`https://ig.me/m/${encodeURIComponent(D.shop.instagram)}`, '_blank'), 500);
+  };
   function contact(msg, prefer) {
-    const wa = waDigits(D.shop.phone);
-    if (prefer !== 'ig' && wa) return window.open(`https://wa.me/${wa}?text=${encodeURIComponent(msg)}`, '_blank');
-    if (D.shop.instagram) {
-      copy(msg); toast(t('copied'));
-      return setTimeout(() => window.open(`https://ig.me/m/${encodeURIComponent(D.shop.instagram)}`, '_blank'), 500);
-    }
+    if (prefer !== 'ig' && waDigits(D.shop.phone)) return window.open(waUrl(msg), '_blank');
+    if (D.shop.instagram) return openIg(msg);
     toast(t('noContact'));
   }
   function copy(text) {
@@ -251,16 +259,28 @@
     const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
     document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch { /* ignore */ } ta.remove();
   }
+  async function reload() {
+    try {
+      const r = await fetch('/api/shop', { cache: 'no-store' });
+      if (r.ok) D = await r.json();
+    } catch { /* keep what we have */ }
+    bag = bag.filter((b) => { const p = prodOf(b.pid); return p && p.colors.some((c) => c.id === b.cid) && p.sizes.some((z) => z.id === b.sid); });
+    saveBag(); render();
+  }
+  let lastOrder = null; // { code, msg } of the order sent from this page, shown in the bag
   function openBag() {
-    const form = store.get('yw_form', { name: '', note: '' });
-    let sent = false;
+    const form = Object.assign({ name: '', phone: '', note: '' }, store.get('yw_form', {}));
+    let busy = false;
     const sh = openSheet('<div data-body></div>');
     const paint = () => {
       const lines = bagLines();
       const ok = lines.filter((l) => l.max > 0);
+      const doneBox = lastOrder ? `<div class="done big"><b>✅ ${esc(t('orderIn', lastOrder.code))}</b><span>${esc(t('orderInSub'))}</span>
+          <div class="done-acts">${D.shop.phone ? `<button class="btn wa" data-again="wa">${WA_ICON}${esc(t('againWa'))}</button>` : ''}
+          ${D.shop.instagram ? `<button class="btn ghost" data-again="ig">${IG_ICON}${esc(t('againIg'))}</button>` : ''}</div></div>` : '';
       $('[data-body]', sh).innerHTML = `<div class="sh-body" style="padding-top:22px">
         <h2 class="sh-title">${esc(t('bag'))}</h2>
-        ${!lines.length ? `<p class="sh-desc">${esc(t('bagEmpty'))}</p><div style="margin-top:18px"><button class="btn ghost" data-keep>${esc(t('keep'))}</button></div>` : `
+        ${!lines.length ? `${doneBox}${lastOrder ? '' : `<p class="sh-desc">${esc(t('bagEmpty'))}</p>`}<div style="margin-top:18px"><button class="btn ghost" data-keep>${esc(t('keep'))}</button></div>` : `
         ${lines.map((l, i) => { const ph = mainPhoto(l.p, l.c.id); return `<div class="bag-line">
           <div class="th">${ph ? `<img src="${esc(ph.url)}" alt="">` : blank(l.c.hex)}</div>
           <div class="bl-main"><b dir="auto">${esc(nameOf(l.p))}</b>
@@ -271,32 +291,64 @@
         </div>`; }).join('')}
         <div class="bag-total"><span>${esc(t('total'))} · ${esc(t('pieces', ok.reduce((a, l) => a + Math.min(l.b.qty, l.max), 0)))}</span><b>${money(bagTotal())}</b></div>
         <div class="field"><label>${esc(t('name'))}</label><input class="input" data-name dir="auto" maxlength="60" value="${esc(form.name)}" autocomplete="name"></div>
-        <div class="field"><label>${esc(t('note'))}</label><textarea class="input" data-note dir="auto" maxlength="300" placeholder="${esc(t('notePh'))}">${esc(form.note)}</textarea></div>
-        ${sent ? `<div class="done">✅ ${esc(t('sent'))}</div>` : ''}`}
+        <div class="field"><label>${esc(t('phone'))}</label><input class="input" data-phone dir="ltr" type="tel" inputmode="tel" maxlength="30" placeholder="${esc(t('phonePh'))}" value="${esc(form.phone)}" autocomplete="tel"></div>
+        <div class="field"><label>${esc(t('note'))}</label><textarea class="input" data-note dir="auto" maxlength="300" placeholder="${esc(t('notePh'))}">${esc(form.note)}</textarea></div>`}
         </div>
         ${lines.length ? `<div class="cta">
-          ${D.shop.phone ? `<button class="btn wa" data-order="wa" ${ok.length ? '' : 'disabled'}>${WA_ICON}${esc(t('orderWa'))}</button>` : ''}
-          ${D.shop.instagram ? `<button class="btn ${D.shop.phone ? 'ghost' : 'ig'}" data-order="ig" ${ok.length ? '' : 'disabled'}>${IG_ICON}${esc(t('orderIg'))}</button>` : ''}
-          ${sent ? `<button class="btn ghost" data-clear>${esc(t('clear'))}</button>` : ''}
+          ${D.shop.phone ? `<button class="btn wa" data-order="wa" ${ok.length && !busy ? '' : 'disabled'}>${WA_ICON}${esc(busy ? t('sending') : t('orderWa'))}</button>` : ''}
+          ${D.shop.instagram ? `<button class="btn ${D.shop.phone ? 'ghost' : 'ig'}" data-order="ig" ${ok.length && !busy ? '' : 'disabled'}>${IG_ICON}${esc(busy && !D.shop.phone ? t('sending') : t('orderIg'))}</button>` : ''}
         </div>` : ''}`;
       const keep = $('[data-keep]', sh); if (keep) keep.onclick = () => closeSheet();
-      const nameIn = $('[data-name]', sh), noteIn = $('[data-note]', sh);
-      if (nameIn) nameIn.oninput = () => { form.name = nameIn.value; store.set('yw_form', form); };
-      if (noteIn) noteIn.oninput = () => { form.note = noteIn.value; store.set('yw_form', form); };
+      for (const k of ['name', 'phone', 'note']) {
+        const el = $(`[data-${k}]`, sh);
+        if (el) el.oninput = () => { form[k] = el.value; store.set('yw_form', form); };
+      }
       $$('[data-dq]', sh).forEach((b) => (b.onclick = () => {
         const l = lines[+b.dataset.dq];
         l.b.qty += Number(b.dataset.d);
         if (l.b.qty <= 0) bag = bag.filter((x) => x !== l.b);
         saveBag(); paint(); render();
       }));
-      $$('[data-order]', sh).forEach((b) => (b.onclick = () => {
-        hit('order');
-        contact(orderMessage(bagLines(), form.name.trim(), form.note.trim()), b.dataset.order);
-        sent = true; paint();
-      }));
-      const clr = $('[data-clear]', sh);
-      if (clr) clr.onclick = () => { bag = []; saveBag(); closeSheet(); render(); };
+      $$('[data-again]', sh).forEach((b) => (b.onclick = () => (b.dataset.again === 'ig' ? openIg(lastOrder.msg) : window.open(waUrl(lastOrder.msg), '_blank'))));
+      $$('[data-order]', sh).forEach((b) => (b.onclick = () => place(b.dataset.order)));
     };
+    // The order is saved first (so the shop sees it in the app and its pieces are held), then the chat opens with its number.
+    async function place(channel) {
+      if (busy) return;
+      const name = form.name.trim(), phone = form.phone.trim(), note = form.note.trim();
+      if (!name) { toast(t('needName')); return $('[data-name]', sh).focus(); }
+      if (phone.replace(/\D/g, '').length < 7) { toast(t('needPhone')); return $('[data-phone]', sh).focus(); }
+      const lines = bagLines().filter((l) => l.max > 0);
+      // phones block a tab opened after waiting, so open it now and point it at the chat once the order is saved
+      const w = channel === 'wa' && waDigits(D.shop.phone) ? window.open('', '_blank') : null;
+      busy = true; paint();
+      let r, j = {};
+      try {
+        r = await fetch('/api/shop/order', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, phone, note, lang, channel, items: lines.map((l) => ({ product_id: l.p.id, color_id: l.c.id, size_id: l.z.id, print: l.b.print, qty: Math.min(l.b.qty, l.max) })) }) });
+        j = await r.json().catch(() => ({}));
+      } catch {
+        // can't reach the shop: send the message the old way so the order isn't lost
+        busy = false;
+        const msg = orderMessage(lines, name, note, null, phone);
+        hit('order');
+        if (w) w.location.href = waUrl(msg); else contact(msg, channel);
+        return paint();
+      }
+      busy = false;
+      if (!r.ok) {
+        if (w) w.close();
+        toast(j.error || t('failed'));
+        if (r.status === 409) await reload();
+        return paint();
+      }
+      const msg = orderMessage(lines, name, note, j.code, phone);
+      lastOrder = { code: j.code, msg };
+      bag = []; saveBag();
+      form.note = ''; store.set('yw_form', form);
+      if (w) w.location.href = waUrl(msg); else if (channel === 'ig') openIg(msg); else contact(msg, channel);
+      paint(); reload();
+    }
     paint();
   }
 

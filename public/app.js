@@ -350,7 +350,8 @@
     const best = stats.best_seller;
     const plist = products();
 
-    const kpis = `
+    const kpis = `${stats.shop_orders_new ? `<button class="so-banner" data-shop-orders><span class="sob-ic">🛍️</span>
+        <span class="sob-t"><b>${stats.shop_orders_new} new catalog order${stats.shop_orders_new === 1 ? '' : 's'}</b><small>From your online shop — tap to make the sale</small></span>${icon.chevron}</button>` : ''}
       <section class="kpis">
         <div class="kpi accent"><div class="kpi-label">In stock</div><div class="kpi-value num"><span data-count="${stats.in_stock}">${fmt(stats.in_stock)}</span><small>pcs</small></div><div class="kpi-foot">${plist.length} product${plist.length === 1 ? '' : 's'}</div></div>
         <div class="kpi"><div class="kpi-label">Sold this month</div><div class="kpi-value num"><span data-count="${stats.month_pieces}">${fmt(stats.month_pieces)}</span><small>pcs</small></div><div class="kpi-foot">${best ? `Top: ${esc(multi() ? best.product + ' ' : '')}${esc(best.color)} ${esc(best.size)} (${best.n})` : `${stats.month_sales} sales`}</div></div>
@@ -482,6 +483,7 @@
       window.scrollTo(0, 0); renderShell();
     }));
     $$('[data-chase]').forEach((b) => (b.onclick = () => openSaleDetail(+b.dataset.chase).catch((e) => toast('err', e.message))));
+    $$('[data-shop-orders]').forEach((b) => (b.onclick = () => openShopOrders()));
   }
 
   function openCellActions(cid, sid) {
@@ -803,11 +805,29 @@
   function openNewSale(preset = {}) {
     if (!products().length) return toast('err', 'Add a product first', 'Stock → + Product');
     const E = preset.edit || null;
+    const SO = !E && preset.shopOrder ? preset.shopOrder : null; // a catalog order being turned into this sale
     const D = { items: E ? E.items.map((i) => ({
       id: i.id, product_id: i.product_id, color_id: i.color_id, size_id: i.size_id, qty: i.qty, print_type: i.print_type,
       unit_price: i.unit_price, free: !!i.free, saved_print: i.print_type, saved_print_price: i.print_price,
       snap: { product: i.product, color: i.color, size: i.size, hex: i.hex },
     })) : [] };
+    let soShort = 0;
+    if (SO) {
+      // the client keeps the price they saw in the catalog; pieces no longer in stock are left out
+      const left = {};
+      for (const it of SO.items) {
+        const k = `${it.color_id}:${it.size_id}`;
+        const pr = productById(it.product_id);
+        if (left[k] == null) left[k] = it.gone || !pr || pr.archived ? 0 : qtyOf(it.color_id, it.size_id);
+        const q = Math.min(it.qty, left[k]);
+        soShort += it.qty - q;
+        if (q <= 0) continue;
+        left[k] -= q;
+        const print = pr.printable ? it.print : 'none';
+        D.items.push({ product_id: it.product_id, color_id: it.color_id, size_id: it.size_id, qty: q, print_type: print,
+          unit_price: Math.max(0, it.unit - printPriceOf(pr, print)), free: false });
+      }
+    }
     // pieces this sale already holds count as available while editing it
     const held = {};
     if (E) for (const i of E.items) held[`${i.color_id}:${i.size_id}`] = (held[`${i.color_id}:${i.size_id}`] || 0) + i.qty;
@@ -820,7 +840,8 @@
       : { on: false, to: '', message: '', hide: false, wrapOn: false, wrap: wrapDefault };
     const saveLabel = E ? 'Save changes & update receipt' : 'Save sale & make receipt';
 
-    const sh = openSheet(`${sheetHead(E ? `Edit ${invNo(E.id)}` : 'New sale')}
+    const sh = openSheet(`${sheetHead(E ? `Edit ${invNo(E.id)}` : SO ? `New sale · ${esc(SO.code)}` : 'New sale')}
+      ${SO ? `<div class="so-from">🛍️ From catalog order <b>${esc(SO.code)}</b> — check the pieces and the payment, then save.${soShort ? ` <span class="warn">${soShort} piece${soShort === 1 ? ' is' : 's are'} out of stock and left out.</span>` : ''}</div>` : ''}
       <div class="row stack-sm">
         <div class="field"><label>Client name</label><input class="input" data-name placeholder="Who is buying? Type a name or number" autocomplete="off" dir="auto" />
           <div class="hint" data-name-hint></div></div>
@@ -1000,6 +1021,14 @@
       if (exact) useClient(exact, false); else showClient(D.client);
     });
     if (preset.client) useClient(preset.client, true);
+    if (SO) {
+      nameIn.value = SO.name;
+      ci.value = SO.phone; paintContact();
+      const v = SO.name.trim().toLowerCase();
+      const known = (S.clients || []).find((c) => c.name.toLowerCase() === v || (c.phone && SO.phone && waDigits(c.phone) === waDigits(SO.phone)));
+      if (known) { D.client = known; showClient(known); }
+      $('[data-note]', sh).value = (SO.note ? `${SO.note} · ` : '') + `Catalog order ${SO.code}`;
+    }
     if (E) {
       nameIn.value = E.customer_name;
       ci.value = contactOf(E); paintContact();
@@ -1020,6 +1049,8 @@
     }));
     $('[data-discount]', sh).oninput = renderTotals;
     let payMode = 'paid';
+    // catalog orders are usually paid on delivery
+    if (SO) { payMode = 'none'; $$('[data-pm]', sh).forEach((q) => q.classList.toggle('on', q.dataset.pm === 'none')); }
     if (E) $('[data-paid]', sh).onchange = (e) => { $('[data-paid-lbl]', sh).textContent = e.target.checked ? 'Paid' : 'Not paid yet'; };
     else $$('[data-pm]', sh).forEach((b) => (b.onclick = () => {
       payMode = b.dataset.pm;
@@ -1045,6 +1076,7 @@
           items: D.items.map((i) => ({ id: i.id, color_id: i.color_id, size_id: i.size_id, qty: i.qty, print_type: i.print_type, unit_price: i.unit_price, free: !!i.free })),
           discount: Number($('[data-discount]', sh).value) || 0, paid: E ? $('[data-paid]', sh).checked : payMode === 'paid', paid_amount: partNow, note: $('[data-note]', sh).value,
           gift: G.on, gift_to: G.to, gift_message: G.message, gift_hide_prices: G.hide, gift_wrap: wrapFee(),
+          ...(SO ? { shop_order_id: SO.id } : {}),
         };
         const r = await api(E ? `/api/sales/${E.id}` : '/api/sales', { method: E ? 'PUT' : 'POST', body });
         S.data = r.state;
@@ -1059,6 +1091,7 @@
           if (S.view === 'sales') reloadSales().catch(() => {});
           preset.onSaved && preset.onSaved(r.sale);
         } else openSaleDone(r.sale);
+        if (SO && S.onOrdersChange) S.onOrdersChange();
       } catch (err) {
         toast('err', 'Could not save', err.message);
         e.target.disabled = false; e.target.textContent = saveLabel;
@@ -1254,6 +1287,80 @@
       $$('[data-open]', sh).forEach((b) => (b.onclick = () => {
         const [kind, id] = b.dataset.open.split(':');
         (kind === 'sale' ? openSaleDetail(+id) : openWsOrder(+id)).catch((e) => toast('err', e.message));
+      }));
+    };
+    load();
+  }
+
+  // ---------- catalog orders: sent from /shop, waiting to become sales ----------
+  const hoursAgo = (iso) => (Date.now() - new Date(iso).getTime()) / 3600000;
+  const agoLabel = (iso) => { const h = hoursAgo(iso); return h < 1 ? `${Math.max(1, Math.round(h * 60))} min ago` : h < 24 ? `${Math.floor(h)} h ago` : `${Math.floor(h / 24)} day${h < 48 ? '' : 's'} ago`; };
+  function shopOrderMessage(o) {
+    const c = cur();
+    return [
+      `مرحبا ${o.name} 👋`,
+      `Yalla Wear here 🖤 We got your order ${o.code} · وصلنا طلبك ${o.code}`,
+      ...o.items.map((i) => `• ${i.qty}× ${i.product} · ${i.color} · ${i.size}${i.print !== 'none' ? ` · ${PRINT[i.print].en}` : ''}`),
+      `Total · المجموع: ${fmt(o.total)} ${c}`,
+      'Where should we deliver it? · وين منوصله؟',
+    ].join('\n');
+  }
+  async function openShopOrders() {
+    const sh = openSheet(`${sheetHead('Catalog orders')}<div data-body>${'<div class="skel sm"></div>'.repeat(3)}</div>`, { wide: true, onClose: () => { S.onOrdersChange = null; } });
+    let O = null, showClosed = false;
+    const after = (r) => { O = r; if (r.state) { S.data = r.state; renderShell(); } if (sh.isConnected) paint(); };
+    const load = async () => {
+      try { after(await api('/api/shop-orders')); } catch (e) { if (sh.isConnected) $('[data-body]', sh).innerHTML = `<p class="muted">${esc(e.message)}</p>`; }
+    };
+    S.onOrdersChange = () => { load(); api('/api/state').then((st) => { S.data = st; renderShell(); }).catch(() => {}); };
+    const pill = (it) => (it.gone ? '<span class="pill unpaid">Not sold any more</span>' : it.have >= it.qty ? '<span class="pill ok">In stock</span>'
+      : it.have > 0 ? `<span class="pill low">Only ${it.have} left</span>` : '<span class="pill unpaid">Sold out</span>');
+    const itemsHtml = (o) => o.items.map((i) => `<div class="so-item">
+        <i class="sw" style="background:${esc(i.hex)}"></i>
+        <span class="so-what">${i.qty} × ${esc(i.product)} · ${esc(i.color)} ${esc(i.size)}${i.print !== 'none' ? ` <small>· ${PRINT[i.print].en}</small>` : ''}</span>
+        <span class="so-price num">${fmt(i.unit * i.qty)}</span>${o.status === 'new' ? pill(i) : ''}</div>`).join('');
+    const holdLine = (o) => {
+      if (!O.hold_hours) return '';
+      if (o.holding) { const left = Math.max(1, Math.ceil(O.hold_hours - hoursAgo(o.created_at))); return `<small class="so-hold">🔒 Pieces kept off the catalog for ${left} more hour${left === 1 ? '' : 's'}</small>`; }
+      return '<small class="so-hold off">Hold ended — these pieces show on the catalog again</small>';
+    };
+    const paint = () => {
+      const c = esc(cur());
+      $('[data-body]', sh).innerHTML = `
+        ${!O.open.length ? '<div class="empty"><b>🛍️ No orders waiting</b>Orders sent from your online catalog show up here.</div>' : O.open.map((o, i) => `<div class="owed-card so-card">
+          <div class="oc-head">
+            <div class="oc-who"><b dir="auto">${esc(o.name)}</b><small>${esc(o.code)} · ${agoLabel(o.created_at)} · <span dir="ltr">${esc(o.phone)}</span>${o.channel === 'ig' ? ' · via Instagram' : ''}</small></div>
+            <div class="oc-amt"><b class="num">${fmt(o.total)}</b><small>${c} · ${((n) => `${n} pc${n === 1 ? "" : "s"}`)(o.items.reduce((a, x) => a + x.qty, 0))}</small></div>
+          </div>
+          <div class="so-items">${itemsHtml(o)}</div>
+          ${o.note ? `<div class="so-note" dir="auto">“${esc(o.note)}”</div>` : ''}
+          ${holdLine(o)}
+          <div class="so-btns">
+            <button class="btn sm primary" data-make="${i}" ${o.items.some((x) => !x.gone && x.have > 0) ? '' : 'disabled'}>${icon.plus}Make the sale</button>
+            <button class="btn sm wa" data-wa="${i}">${icon.wa}Message</button>
+            <button class="btn sm ghost" data-decline="${i}">Decline</button>
+          </div>
+        </div>`).join('')}
+        ${O.closed.length ? `<button class="btn sm ghost block so-toggle" data-closed>${showClosed ? 'Hide' : 'Show'} done & declined (${O.closed.length})</button>
+        ${showClosed ? O.closed.map((o, i) => `<div class="so-closed">
+          <div><b dir="auto">${esc(o.name)}</b> <small>${esc(o.code)} · ${fmt(o.total)} ${c}</small></div>
+          ${o.status === 'done' ? (o.sale ? `<button class="btn sm" data-sale="${o.sale.id}">${o.sale.cancelled ? 'Cancelled · ' : ''}${invNo(o.sale.id)} ${icon.chevron}</button>` : '<span class="pill">Sale deleted</span>')
+            : `<span class="so-dec"><span class="pill unpaid">Declined</span><button class="btn sm ghost" data-reopen="${i}">Undo</button></span>`}
+        </div>`).join('') : ''}` : ''}`;
+      $$('[data-make]', sh).forEach((b) => (b.onclick = () => openNewSale({ shopOrder: O.open[+b.dataset.make] })));
+      $$('[data-wa]', sh).forEach((b) => (b.onclick = () => { const o = O.open[+b.dataset.wa]; window.open(`https://wa.me/${waDigits(o.phone)}?text=${encodeURIComponent(shopOrderMessage(o))}`, '_blank'); }));
+      $$('[data-decline]', sh).forEach((b) => (b.onclick = async () => {
+        const o = O.open[+b.dataset.decline];
+        if (!(await confirmSheet(`Decline ${o.code}?`, `${o.name}'s order closes and its pieces go back on the catalog. Nothing changes in stock. Tell them in the chat.`, 'Decline order', true))) return;
+        try {
+          after(await api(`/api/shop-orders/${o.id}/decline`, { body: { declined: true } }));
+          toast('ok', `${o.code} declined`, 'Its pieces are back on the catalog', 5000, { label: 'Undo', run: () => api(`/api/shop-orders/${o.id}/decline`, { body: { declined: false } }).then(after).catch((e) => toast('err', e.message)) });
+        } catch (e) { toast('err', 'Could not decline', e.message); }
+      }));
+      const tg = $('[data-closed]', sh); if (tg) tg.onclick = () => { showClosed = !showClosed; paint(); };
+      $$('[data-sale]', sh).forEach((b) => (b.onclick = () => openSaleDetail(+b.dataset.sale).catch((e) => toast('err', e.message))));
+      $$('[data-reopen]', sh).forEach((b) => (b.onclick = async () => {
+        try { after(await api(`/api/shop-orders/${O.closed[+b.dataset.reopen].id}/decline`, { body: { declined: false } })); } catch (e) { toast('err', e.message); }
       }));
     };
     load();
@@ -2284,6 +2391,7 @@
     try {
       const v = new URL(url, location.origin).searchParams.get('view');
       if (v === 'owed' && S.data) return openOwed();
+      if (v === 'orders' && S.data) return openShopOrders();
       if (v === 'restock' && S.data) { S.view = 'stock'; renderShell(); return openRestockPlan(); }
       if (['todo', 'wholesale', 'sales', 'clients', 'stock'].includes(v) && S.data) { S.view = v; if (v === 'todo') S.todo = null; renderShell(); }
     } catch { /* ignore */ }
@@ -3311,6 +3419,11 @@
         <div class="field"><label>Note on top (optional)</label><input class="input" data-k="catalog_note" value="${esc(st.catalog_note || '')}" maxlength="300" placeholder="e.g. Delivery all over Damascus" /></div>
         <div class="field"><label>Arabic note</label><input class="input ar" dir="rtl" data-k="catalog_note_ar" value="${esc(st.catalog_note_ar || '')}" maxlength="300" placeholder="مثلاً توصيل لكل دمشق" /></div>
       </div>
+      <div class="row stack-sm" style="align-items:flex-end">
+        <div class="field"><label>Hold ordered pieces for (hours, 0 = don't hold)</label><input class="input num" type="number" min="0" data-k="catalog_hold_hours" value="${esc(st.catalog_hold_hours ?? '24')}" />
+          <div class="hint">While you answer, those pieces don't show on the catalog, so nobody else orders the last one.</div></div>
+        <div class="field" style="flex:0 0 auto"><button class="btn" data-cat-orders>🛍️ Catalog orders${S.data.stats.shop_orders_new ? ` · ${S.data.stats.shop_orders_new} new` : ''}</button></div>
+      </div>
       <div class="plist cat-plist">${all.filter((x) => !x.archived).map((x) => `<div class="pitem">
         <div class="pi-main"><b>${esc(x.name)}</b><small>${x.catalog === 0 ? 'Hidden from the catalog' : 'In the catalog'} · <span data-cat-count="${x.id}">…</span></small></div>
         <button class="btn sm" data-cat-p="${x.id}">📸 Photos</button></div>`).join('')}</div>
@@ -3381,6 +3494,7 @@
     };
     const rm = $('[data-logo-rm]', sh);
     if (rm) rm.onclick = () => { logo = ''; $('[data-logo-prev]', sh).innerHTML = '<img src="/brand/mark.png" alt="">'; rm.remove(); };
+    $('[data-cat-orders]', sh).onclick = () => openShopOrders();
     $('[data-save]', sh).onclick = async () => {
       const body = { logo, ws_show_stock: $('[data-ws-stock]', sh).checked ? '1' : '0',
         catalog_on: $('[data-cat-on]', sh).checked ? '1' : '0', catalog_few_left: $('[data-cat-few]', sh).checked ? '1' : '0' };
@@ -3667,6 +3781,13 @@
       const mineBefore = myOpen(), mineNow = myOpen(fresh.stats.tasks_open);
       if (mineNow > mineBefore) { chime(); toast('ok', `📋 ${mineNow - mineBefore} new on your to-do list`, 'Tap the ✓ button at the top', 6000); }
       if (JSON.stringify(fresh.stats.tasks_open) !== JSON.stringify(S.data.stats.tasks_open)) S.todo = null;
+      // a new order from the online catalog (the push notification covers a closed app)
+      const soNew = (fresh.stats.shop_orders_new || 0) - (S.data.stats.shop_orders_new || 0);
+      if (soNew > 0) {
+        chime();
+        toast('ok', `🛍️ ${soNew === 1 ? 'New catalog order' : soNew + ' new catalog orders'}`, 'Tap to see it and make the sale', 8000, { label: 'Open', run: () => openShopOrders() });
+      }
+      if (fresh.stats.shop_orders_new !== S.data.stats.shop_orders_new && S.onOrdersChange) S.onOrdersChange();
       const changed = fresh.stock.filter((r) => {
         const old = S.data.stock.find((o) => o.color_id === r.color_id && o.size_id === r.size_id);
         return !old || old.qty !== r.qty;
@@ -3710,7 +3831,7 @@
       // opened from a notification or a shared list link: /?view=todo
       const v = new URLSearchParams(location.search).get('view');
       if (['todo', 'wholesale', 'sales', 'clients'].includes(v)) { S.view = v; history.replaceState(null, '', '/'); }
-      if (v === 'owed' || v === 'restock') { history.replaceState(null, '', '/'); setTimeout(() => (v === 'owed' ? openOwed() : openRestockPlan()), 400); }
+      if (v === 'owed' || v === 'restock' || v === 'orders') { history.replaceState(null, '', '/'); setTimeout(() => (v === 'owed' ? openOwed() : v === 'orders' ? openShopOrders() : openRestockPlan()), 400); }
       S.enter = true;
       renderShell();
       const a = alerts();
