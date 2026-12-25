@@ -1252,3 +1252,22 @@ section.wp { margin-bottom: 26px; padding: 0; }
 .so-dec { display: inline-flex; align-items: center; gap: 6px; }
 .so-from { margin: -4px 0 14px; padding: 10px 12px; border-radius: 12px; background: var(--mint-soft); border: 1px solid rgba(192, 219, 198, .35); font-size: 13.5px; }
 .so-from .warn { color: var(--amber); font-weight: 600; }
+
+/* waiting for sizes */
+.so-banner.bk { border-color: rgba(255, 194, 75, .45); background: linear-gradient(135deg, rgba(255, 194, 75, .18), var(--surface) 70%); }
+.so-banner.bk .sob-t b, .so-banner.bk svg { color: var(--amber); }
+.bk-lbl { display: block; margin: 4px 0 8px; }
+.bk-card.ready { border-color: rgba(192, 219, 198, .45); }
+.bk-card .oc-who b { display: flex; align-items: center; gap: 8px; }
+.bk-card .oc-who .sw { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--line-2); flex: 0 0 auto; }
+.bk-card .pill { text-transform: none; letter-spacing: 0; white-space: nowrap; }
+.bk-people { margin: 10px 0 4px; }
+.bk-person { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 9px 0; border-top: 1px solid var(--line); }
+.bk-person small { display: block; color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+.bk-acts { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.icon-btn.sm { width: 34px; height: 34px; border-radius: 10px; }
+.icon-btn.sm svg { width: 16px; height: 16px; }
+.bk-card > .btn.block { margin-top: 8px; }
+.bk-hint { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; margin: -4px 0 14px; padding: 10px 12px; border-radius: 12px; border: 1px solid rgba(255, 194, 75, .35); background: var(--amber-soft); color: var(--amber); font-weight: 600; font-size: 13.5px; text-align: start; cursor: pointer; }
+.bk-hint svg { width: 16px; height: 16px; flex: 0 0 auto; }
+.cat-btns { display: flex; flex-wrap: wrap; gap: 8px; }

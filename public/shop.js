@@ -36,6 +36,8 @@
       phone: 'Your WhatsApp number', phonePh: '09xx xxx xxx', needName: 'Write your name', needPhone: 'Write your WhatsApp number so we can confirm',
       sending: 'Sending…', failed: 'Could not send — check your internet and try again', orderIn: (c) => `Order ${c} is in ✓`,
       orderInSub: 'We’ll reply on WhatsApp to confirm it and arrange delivery.', againWa: 'Open WhatsApp again', againIg: 'Copy message & open Instagram',
+      notifyMe: 'Tell me when it’s back', notifyTitle: 'We’ll message you on WhatsApp when this size is back.', notifyBtn: 'Notify me',
+      notifyDone: 'We’ll tell you on WhatsApp when it’s back', askChat: 'Or ask us on WhatsApp',
     },
     ar: {
       title: 'تسوّق <em>يلا وير</em>', sub: 'اضغط على القطعة لتشوف الألوان والمقاسات. اطلب عالواتساب — منرد بسرعة.',
@@ -51,6 +53,8 @@
       phone: 'رقم الواتساب', phonePh: '09xx xxx xxx', needName: 'اكتب اسمك', needPhone: 'اكتب رقم الواتساب لنأكدلك الطلب',
       sending: 'عم نبعت…', failed: 'ما انبعت — تأكد من الإنترنت وجرّب كمان مرة', orderIn: (c) => `وصلنا طلبك ${c} ✓`,
       orderInSub: 'منرد عليك عالواتساب لنأكد الطلب ونرتب التوصيل.', againWa: 'افتح الواتساب كمان مرة', againIg: 'انسخ الرسالة وافتح الإنستغرام',
+      notifyMe: 'خبّرني لما يرجع', notifyTitle: 'منبعتلك عالواتساب لما يرجع هالمقاس.', notifyBtn: 'خبّرني',
+      notifyDone: 'رح نخبرك عالواتساب لما يرجع', askChat: 'أو اسألنا عالواتساب',
     },
   };
   let lang = store.get('yw_lang', (navigator.language || '').toLowerCase().startsWith('ar') ? 'ar' : 'en');
@@ -60,6 +64,8 @@
   let filter = 'all';
   let bag = store.get('yw_bag', []); // [{ pid, cid, sid, print, qty }]
   const saveBag = () => store.set('yw_bag', bag);
+  let asked = store.get('yw_asked', []); // "color:size" this phone asked to hear about
+  const askedFor = (cid, sid) => asked.includes(`${cid}:${sid}`);
   const cur = () => (D ? D.shop.currency : 'SYP');
   const money = (n) => `${fmt(n)} ${cur()}`;
   const prodOf = (pid) => D.products.find((p) => p.id === pid);
@@ -179,7 +185,7 @@
           <div class="lbl">${esc(t('color'))} <span dir="auto">${esc(nameOf(color))}</span></div>
           <div class="opts">${p.colors.map((c) => `<button class="opt col ${c.id === S.cid ? 'on' : ''} ${colorOut(p, c.id) ? 'out' : ''}" data-c="${c.id}" aria-label="${esc(nameOf(c))}"><i class="sw" style="background:${esc(c.hex)}"></i><span dir="auto">${esc(nameOf(c))}</span></button>`).join('')}</div>
           <div class="lbl">${esc(t('size'))}</div>
-          <div class="opts">${p.sizes.map((z) => { const v = stockOf(p, S.cid, z.id); return `<button class="opt ${z.id === S.sid ? 'on' : ''} ${v === 0 ? 'out' : ''}" data-s="${z.id}">${esc(z.name)}${v > 0 ? `<span class="few">${esc(t('leftShort', v))}</span>` : ''}</button>`; }).join('')}</div>
+          <div class="opts">${p.sizes.map((z) => { const v = stockOf(p, S.cid, z.id); return `<button class="opt ${z.id === S.sid ? 'on' : ''} ${v === 0 ? 'out' : ''}" data-s="${z.id}">${esc(z.name)}${v > 0 ? `<span class="few">${esc(t('leftShort', v))}</span>` : v === 0 && askedFor(S.cid, z.id) ? '<span class="few bell">🔔</span>' : ''}</button>`; }).join('')}</div>
           ${S.sid && st === 0 ? `<div class="hint warn">${esc(t('outSize'))}</div>` : S.sid && st > 0 ? `<div class="hint warn">${esc(t('left', st))}</div>` : !S.sid ? `<div class="hint">${esc(t('pickSize'))}</div>` : ''}
           ${p.printable ? `<div class="lbl">${esc(t('print'))}</div>
           <div class="opts">${PRINTS(p).map(([k, l, add]) => `<button class="opt ${S.print === k ? 'on' : ''}" data-p="${k}">${esc(l)}${add ? ` <small>+${fmt(add)}</small>` : ''}</button>`).join('')}</div>` : ''}
@@ -189,14 +195,43 @@
           </div>
         </div>
         <div class="cta">
-          ${S.sid && st === 0
-    ? `<button class="btn wa" data-ask>${WA_ICON}${esc(t('ask'))}</button>`
+          ${S.sid && st === 0 ? (askedFor(S.cid, S.sid)
+    ? `<div class="done back-done">🔔 ${esc(t('notifyDone'))}</div><button class="link-btn" data-ask>${esc(t('askChat'))}</button>`
+    : S.notify
+      ? `<div class="notify-box"><p>🔔 ${esc(t('notifyTitle'))}</p>
+          <input class="input" data-nname dir="auto" maxlength="60" placeholder="${esc(t('name'))}" value="${esc(store.get('yw_form', {}).name || '')}" autocomplete="name">
+          <input class="input" data-nphone dir="ltr" type="tel" inputmode="tel" maxlength="30" placeholder="${esc(lang === 'ar' ? t('phone') : `${t('phone')} · ${t('phonePh')}`)}" value="${esc(store.get('yw_form', {}).phone || '')}" autocomplete="tel">
+          <button class="btn main" data-nsend>${esc(t('notifyBtn'))}</button></div>`
+      : `<button class="btn main" data-notify>🔔 ${esc(t('notifyMe'))}</button><button class="link-btn" data-ask>${esc(t('askChat'))}</button>`)
     : `<button class="btn main" data-add ${S.sid ? '' : 'disabled'}>${esc(S.sid ? t('add') : t('pickSize'))}</button>`}
         </div>`;
       const track = $('.gal-track', sh);
       if (track && gallery.length > 1) track.onscroll = () => { const i = Math.round(Math.abs(track.scrollLeft) / track.clientWidth); $$('.gal-dots i', sh).forEach((d, j) => d.classList.toggle('on', i === j)); };
       $$('[data-c]', sh).forEach((b) => (b.onclick = () => { S.cid = +b.dataset.c; if (S.sid && stockOf(p, S.cid, S.sid) === 0) S.sid = null; paint(); }));
-      $$('[data-s]', sh).forEach((b) => (b.onclick = () => { S.sid = +b.dataset.s; paint(); }));
+      $$('[data-s]', sh).forEach((b) => (b.onclick = () => { S.sid = +b.dataset.s; S.notify = false; paint(); }));
+      const nOpen = $('[data-notify]', sh);
+      if (nOpen) nOpen.onclick = () => { S.notify = true; paint(); const f = $(store.get('yw_form', {}).name ? '[data-nphone]' : '[data-nname]', sh); if (f) f.focus(); };
+      const nSend = $('[data-nsend]', sh);
+      if (nSend) nSend.onclick = async () => {
+        const name = $('[data-nname]', sh).value.trim(), phone = $('[data-nphone]', sh).value.trim();
+        if (!name) { toast(t('needName')); return $('[data-nname]', sh).focus(); }
+        if (phone.replace(/\D/g, '').length < 7) { toast(t('needPhone')); return $('[data-nphone]', sh).focus(); }
+        store.set('yw_form', Object.assign(store.get('yw_form', {}), { name, phone }));
+        nSend.disabled = true; nSend.textContent = t('sending');
+        try {
+          const r = await fetch('/api/shop/notify', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ color_id: S.cid, size_id: S.sid, name, phone, lang }) });
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok) {
+            toast(j.error || t('failed'));
+            if (r.status === 409) { closeSheet(); await reload(); openProduct(p.id, { cid: S.cid }); }
+            else { nSend.disabled = false; nSend.textContent = t('notifyBtn'); }
+            return;
+          }
+          asked = [...new Set([...asked, `${S.cid}:${S.sid}`])]; store.set('yw_asked', asked);
+          S.notify = false; paint();
+        } catch { toast(t('failed')); nSend.disabled = false; nSend.textContent = t('notifyBtn'); }
+      };
       $$('[data-p]', sh).forEach((b) => (b.onclick = () => { S.print = b.dataset.p; paint(); }));
       $$('[data-q]', sh).forEach((b) => (b.onclick = () => { S.qty = Math.max(1, S.qty + Number(b.dataset.q)); paint(); }));
       const add = $('[data-add]', sh);

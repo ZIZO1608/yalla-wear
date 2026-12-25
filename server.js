@@ -239,6 +239,15 @@ CREATE TABLE IF NOT EXISTS shop_orders (
 CREATE INDEX IF NOT EXISTS idx_shop_orders_status ON shop_orders(status, created_at);
 `);
 insertSetting.run('catalog_hold_hours', '24'); // a new catalog order keeps its pieces off the catalog this long (0 = don't hold)
+// "tell me when it's back": a client leaves a number for a sold-out size. status waiting → told / dropped.
+// alerted_at = the phones were told this size is back (cleared when it sells out again, so they hear it next time too)
+db.exec(`
+CREATE TABLE IF NOT EXISTS back_requests (
+  id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, product_id INTEGER NOT NULL, color_id INTEGER NOT NULL, size_id INTEGER NOT NULL,
+  name TEXT NOT NULL, phone TEXT NOT NULL, lang TEXT NOT NULL DEFAULT 'en', status TEXT NOT NULL DEFAULT 'waiting',
+  alerted_at TEXT, done_at TEXT, done_by TEXT);
+CREATE INDEX IF NOT EXISTS idx_back_requests ON back_requests(status, color_id, size_id);
+`);
 // one time: every sale already marked paid becomes one payment for its total, received by whoever made the sale
 if (!db.prepare("SELECT 1 FROM settings WHERE key = 'payments_seeded'").get()) {
   db.transaction(() => {
@@ -502,6 +511,7 @@ function buildState() {
       ws_pending: db.prepare("SELECT COUNT(*) n FROM ws_orders WHERE status = 'pending'").get().n,
       restock_now: restockPlan().items.filter((i) => i.urgency === 'now').length,
       shop_orders_new: db.prepare("SELECT COUNT(*) n FROM shop_orders WHERE status = 'new'").get().n,
+      ...backStats(),
       // per person; '' = the whole team (orders to prepare and deliver)
       tasks_open: Object.fromEntries(db.prepare("SELECT assignee, COUNT(*) n FROM tasks WHERE status = 'open' GROUP BY assignee").all().map((r) => [r.assignee, r.n])),
     },
@@ -677,6 +687,13 @@ app.post('/api/products/:id/archive', auth, (req, res, next) => {
     if (!r.changes) throw new HttpError(404, 'Product not found');
     res.json({ state: buildState() });
   } catch (e) { next(e); }
+});
+
+// After anything that can put pieces back (restock, count fix, cancelled or edited sale, declined catalog order,
+// wholesale changes), check whether a size clients asked for is back.
+app.use(['/api/restock', '/api/stock', '/api/sales', '/api/shop-orders', '/api/ws-orders', '/api/ws/orders'], (req, res, next) => {
+  if (req.method !== 'GET') res.on('finish', () => { if (res.statusCode < 400) backSoon(); });
+  next();
 });
 
 // ---- sales ----
@@ -1812,6 +1829,120 @@ app.post('/api/shop-orders/:id/decline', auth, (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// ---- "tell me when it's back" ----
+// What the catalog offers for a size right now: real stock minus what waiting catalog orders hold.
+function freeStock(keys) {
+  const held = heldPieces();
+  const out = {};
+  for (const k of keys) {
+    const [c, s] = k.split(':').map(Number);
+    const r = db.prepare(`SELECT st.qty, c.archived ca, s.archived sa, p.archived pa FROM stock st JOIN colors c ON c.id = st.color_id
+      JOIN sizes s ON s.id = st.size_id JOIN products p ON p.id = c.product_id WHERE st.color_id = ? AND st.size_id = ?`).get(c, s);
+    out[k] = !r || r.ca || r.sa || r.pa ? 0 : r.qty - (held[k] || 0);
+  }
+  return out;
+}
+const waitingKeys = () => db.prepare("SELECT color_id, size_id, COUNT(*) n FROM back_requests WHERE status = 'waiting' GROUP BY color_id, size_id").all();
+function backStats() {
+  const rows = waitingKeys();
+  const free = freeStock(rows.map((r) => `${r.color_id}:${r.size_id}`));
+  return {
+    back_waiting: Object.fromEntries(rows.map((r) => [`${r.color_id}:${r.size_id}`, r.n])),
+    back_ready: rows.filter((r) => free[`${r.color_id}:${r.size_id}`] > 0).reduce((a, r) => a + r.n, 0),
+  };
+}
+// The phones hear once when a size people wait for is back; if it sells out again, they hear again next time.
+function backAlerts() {
+  const rows = waitingKeys();
+  if (!rows.length) return;
+  const free = freeStock(rows.map((r) => `${r.color_id}:${r.size_id}`));
+  const now = nowISO();
+  const fresh = [];
+  db.transaction(() => {
+    for (const r of rows) {
+      const k = `${r.color_id}:${r.size_id}`;
+      if (free[k] <= 0) {
+        db.prepare("UPDATE back_requests SET alerted_at = NULL WHERE status = 'waiting' AND color_id = ? AND size_id = ?").run(r.color_id, r.size_id);
+        continue;
+      }
+      const n = db.prepare("UPDATE back_requests SET alerted_at = ? WHERE status = 'waiting' AND color_id = ? AND size_id = ? AND alerted_at IS NULL").run(now, r.color_id, r.size_id).changes;
+      if (n) fresh.push({ ...r, n });
+    }
+  })();
+  if (!fresh.length || !hooks.notify) return;
+  const label = (r) => db.prepare('SELECT p.name || \' \' || c.name || \' \' || s.name l FROM colors c JOIN sizes s ON s.id = ? JOIN products p ON p.id = c.product_id WHERE c.id = ?').get(r.size_id, r.color_id)?.l || 'A size';
+  const people = fresh.reduce((a, r) => a + r.n, 0);
+  hooks.notify(Object.keys(USERS), {
+    title: fresh.length === 1 ? `🔔 ${label(fresh[0])} is back — ${people} client${people === 1 ? '' : 's'} asked` : `🔔 ${fresh.length} sizes are back — ${people} clients asked`,
+    body: (fresh.length === 1 ? '' : fresh.slice(0, 3).map(label).join(' · ') + ' — ') + 'tap to tell them on WhatsApp',
+    url: '/?view=back', tag: 'back-in-stock',
+  }).catch(() => {});
+}
+const backSoon = () => setImmediate(() => { try { backAlerts(); } catch (e) { console.warn('[yalla] back-in-stock check failed', e.message); } });
+
+const backTries = new Map(); // ip → times of recent requests
+app.post('/api/shop/notify', (req, res, next) => {
+  try {
+    if (getSettings().catalog_on === '0') throw new HttpError(404, 'The catalog is closed');
+    const ip = req.ip || 'unknown', t0 = Date.now();
+    const recent = (backTries.get(ip) || []).filter((x) => t0 - x < 3600 * 1000);
+    if (recent.length >= 20) throw new HttpError(429, 'Too many requests — message us on WhatsApp');
+    if (db.prepare("SELECT COUNT(*) n FROM back_requests WHERE status = 'waiting'").get().n >= 3000) throw new HttpError(429, 'Message us on WhatsApp instead');
+    const b = req.body || {};
+    const name = str(b.name, 60), phone = str(b.phone, 30), digits = phone.replace(/\D/g, '');
+    if (!name) throw new HttpError(400, 'Your name is missing');
+    if (digits.length < 7 || digits.length > 15) throw new HttpError(400, 'Check your phone number');
+    const cid = int(b.color_id), sid = int(b.size_id);
+    const v = db.prepare(`SELECT p.id product_id, p.catalog, p.archived pa, c.archived ca, s.archived sa, s.product_id s_pid
+      FROM colors c JOIN sizes s ON s.id = ? JOIN products p ON p.id = c.product_id WHERE c.id = ?`).get(sid, cid);
+    if (!v || v.s_pid !== v.product_id || v.pa || v.ca || v.sa || !v.catalog) throw new HttpError(409, 'This piece is not in the catalog any more');
+    if (freeStock([`${cid}:${sid}`])[`${cid}:${sid}`] > 0) throw new HttpError(409, 'Good news — it’s in stock now. Add it to your bag!');
+    // one request per number and size is enough
+    const same = db.prepare("SELECT id, phone FROM back_requests WHERE status = 'waiting' AND color_id = ? AND size_id = ?").all(cid, sid)
+      .find((r) => r.phone.replace(/\D/g, '').slice(-9) === digits.slice(-9));
+    if (same) db.prepare('UPDATE back_requests SET name = ? WHERE id = ?').run(name, same.id);
+    else {
+      db.prepare('INSERT INTO back_requests (created_at, product_id, color_id, size_id, name, phone, lang) VALUES (?,?,?,?,?,?,?)')
+        .run(nowISO(), v.product_id, cid, sid, name, phone, b.lang === 'ar' ? 'ar' : 'en');
+      recent.push(t0); backTries.set(ip, recent);
+      if (backTries.size > 5000) backTries.clear();
+    }
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+// for the app: one group per size, sizes that are back first
+function backList() {
+  const rows = db.prepare(`SELECT r.*, p.name product, p.name_ar product_ar, c.name color, c.hex, s.name size, s.sort ssort
+    FROM back_requests r JOIN products p ON p.id = r.product_id JOIN colors c ON c.id = r.color_id JOIN sizes s ON s.id = r.size_id
+    WHERE r.status = 'waiting' ORDER BY r.created_at`).all();
+  const free = freeStock([...new Set(rows.map((r) => `${r.color_id}:${r.size_id}`))]);
+  const groups = new Map();
+  for (const r of rows) {
+    const k = `${r.color_id}:${r.size_id}`;
+    if (!groups.has(k)) groups.set(k, { key: k, product_id: r.product_id, color_id: r.color_id, size_id: r.size_id, product: r.product, color: r.color, hex: r.hex, size: r.size, free: free[k], people: [] });
+    groups.get(k).people.push({ id: r.id, name: r.name, phone: r.phone, lang: r.lang, created_at: r.created_at });
+  }
+  const list = [...groups.values()].sort((a, b) => (b.free > 0) - (a.free > 0) || b.people.length - a.people.length);
+  const done = db.prepare(`SELECT r.id, r.name, r.phone, r.status, r.done_at, r.done_by, p.name product, c.name color, s.name size
+    FROM back_requests r JOIN products p ON p.id = r.product_id JOIN colors c ON c.id = r.color_id JOIN sizes s ON s.id = r.size_id
+    WHERE r.status != 'waiting' ORDER BY r.done_at DESC LIMIT 30`).all();
+  return { groups: list, done, waiting: rows.length };
+}
+app.get('/api/back-requests', auth, (req, res) => res.json(backList()));
+// status: told (we messaged them) · dropped (not needed) · waiting (Undo)
+app.post('/api/back-requests/status', auth, (req, res, next) => {
+  try {
+    const ids = (Array.isArray(req.body.ids) ? req.body.ids : []).map((x) => int(x)).filter(Boolean);
+    const status = ['told', 'dropped', 'waiting'].includes(req.body.status) ? req.body.status : null;
+    if (!ids.length || !status) throw new HttpError(400, 'Nothing to change');
+    const waiting = status === 'waiting';
+    db.prepare(`UPDATE back_requests SET status = ?, done_at = ?, done_by = ? WHERE id IN (${ids.map(() => '?').join(',')})`)
+      .run(status, waiting ? null : nowISO(), waiting ? null : req.user, ...ids);
+    res.json({ ...backList(), state: buildState() });
+  } catch (e) { next(e); }
+});
+
 app.get('/shop/img/:file', (req, res) => {
   if (!PHOTO_RE.test(req.params.file)) return res.status(404).end();
   const file = path.join(CATALOG_DIR, req.params.file);
@@ -2060,6 +2191,7 @@ function dailyNudges() {
   if (!hooks.notify) return;
   const hour = new Date().getHours();
   if (hour < 10 || hour >= 21) return;
+  backAlerts(); // sizes clients wait for (normally caught right after the stock change)
   const team = Object.keys(USERS);
   const fmtN = (n) => Number(n).toLocaleString('en-US');
   const owed = owedList();

@@ -170,3 +170,10 @@ textarea.input { resize: vertical; min-height: 64px; }
 .foot a { color: var(--mint); text-decoration: none; unicode-bidi: isolate; }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* tell me when it's back */
+.notify-box { display: grid; gap: 8px; padding: 12px; margin-bottom: 4px; border-radius: 16px; background: var(--surface); border: 1px solid var(--line-2); }
+.notify-box p { margin: 0 0 2px; font-size: 14px; color: var(--muted); }
+.back-done { margin: 0 0 4px; text-align: center; }
+.link-btn { display: block; width: 100%; margin-top: 6px; padding: 8px; background: none; border: 0; color: var(--muted); font: inherit; font-size: 14px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.opt .few.bell { background: var(--surface-2); color: inherit; }

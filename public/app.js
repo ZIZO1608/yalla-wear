@@ -352,6 +352,8 @@
 
     const kpis = `${stats.shop_orders_new ? `<button class="so-banner" data-shop-orders><span class="sob-ic">🛍️</span>
         <span class="sob-t"><b>${stats.shop_orders_new} new catalog order${stats.shop_orders_new === 1 ? '' : 's'}</b><small>From your online shop — tap to make the sale</small></span>${icon.chevron}</button>` : ''}
+      ${stats.back_ready ? `<button class="so-banner bk" data-back-list><span class="sob-ic">🔔</span>
+        <span class="sob-t"><b>${stats.back_ready} client${stats.back_ready === 1 ? ' is' : 's are'} waiting for a size that’s back</b><small>Tap to tell them on WhatsApp</small></span>${icon.chevron}</button>` : ''}
       <section class="kpis">
         <div class="kpi accent"><div class="kpi-label">In stock</div><div class="kpi-value num"><span data-count="${stats.in_stock}">${fmt(stats.in_stock)}</span><small>pcs</small></div><div class="kpi-foot">${plist.length} product${plist.length === 1 ? '' : 's'}</div></div>
         <div class="kpi"><div class="kpi-label">Sold this month</div><div class="kpi-value num"><span data-count="${stats.month_pieces}">${fmt(stats.month_pieces)}</span><small>pcs</small></div><div class="kpi-foot">${best ? `Top: ${esc(multi() ? best.product + ' ' : '')}${esc(best.color)} ${esc(best.size)} (${best.n})` : `${stats.month_sales} sales`}</div></div>
@@ -484,6 +486,7 @@
     }));
     $$('[data-chase]').forEach((b) => (b.onclick = () => openSaleDetail(+b.dataset.chase).catch((e) => toast('err', e.message))));
     $$('[data-shop-orders]').forEach((b) => (b.onclick = () => openShopOrders()));
+    $$('[data-back-list]').forEach((b) => (b.onclick = () => openBackRequests()));
   }
 
   function openCellActions(cid, sid) {
@@ -494,11 +497,13 @@
         <div style="width:54px;height:54px;border-radius:14px;background:${esc(c.hex)};border:1px solid var(--line-2)"></div>
         <div><div class="kpi-label">In stock</div><div class="kpi-value num" style="margin:0">${q}</div></div>
       </div>
+      ${(S.data.stats.back_waiting || {})[`${cid}:${sid}`] ? `<button class="bk-hint" data-back-hint>🔔 ${S.data.stats.back_waiting[`${cid}:${sid}`]} client${S.data.stats.back_waiting[`${cid}:${sid}`] === 1 ? '' : 's'} asked to hear when this is back ${icon.chevron}</button>` : ''}
       <button class="btn primary block" data-sell ${q ? '' : 'disabled'}>${icon.plus}Sell this one</button>
       <div style="height:14px"></div>
       <div class="label" style="margin-bottom:8px">Fix the count (after a manual check)</div>
       <div class="row"><input class="input num" type="number" min="0" inputmode="numeric" value="${q}" data-set /><button class="btn" data-save style="flex:0 0 auto">Save count</button></div>`);
     $('[data-sell]', sh).onclick = () => { closeSheet(); openNewSale({ product_id: p.id, color_id: cid, size_id: sid }); };
+    const bh = $('[data-back-hint]', sh); if (bh) bh.onclick = () => openBackRequests();
     $('[data-save]', sh).onclick = (ev) => busy(ev.currentTarget, async () => {
       const raw = $('[data-set]', sh).value.trim();
       const n = Number(raw);
@@ -1361,6 +1366,76 @@
       $$('[data-sale]', sh).forEach((b) => (b.onclick = () => openSaleDetail(+b.dataset.sale).catch((e) => toast('err', e.message))));
       $$('[data-reopen]', sh).forEach((b) => (b.onclick = async () => {
         try { after(await api(`/api/shop-orders/${O.closed[+b.dataset.reopen].id}/decline`, { body: { declined: false } })); } catch (e) { toast('err', e.message); }
+      }));
+    };
+    load();
+  }
+
+  // ---------- waiting for sizes: clients who asked to hear when a sold-out size is back ----------
+  function backMessage(g, person) {
+    const link = `${location.origin}/shop?p=${g.product_id}`;
+    return [
+      `مرحبا ${person.name} 👋 Hi ${person.name}!`,
+      'Good news from Yalla Wear 🖤 · خبر حلو من يلا وير',
+      `${g.product} · ${g.color} · ${g.size} is back in stock · رجع متوفر`,
+      `Order it here · اطلبه من هون: ${link}`,
+    ].join('\n');
+  }
+  async function openBackRequests() {
+    const sh = openSheet(`${sheetHead('Waiting for sizes')}<div data-body>${'<div class="skel sm"></div>'.repeat(3)}</div>`, { wide: true, onClose: () => { S.onBackChange = null; } });
+    let B = null, showDone = false;
+    const after = (r) => { B = r; if (r.state) { S.data = r.state; renderShell(); } if (sh.isConnected) paint(); };
+    const load = async () => {
+      try { after(await api('/api/back-requests')); } catch (e) { if (sh.isConnected) $('[data-body]', sh).innerHTML = `<p class="muted">${esc(e.message)}</p>`; }
+    };
+    S.onBackChange = load;
+    const setStatus = (ids, status) => api('/api/back-requests/status', { body: { ids, status } });
+    const paint = () => {
+      const ready = B.groups.filter((g) => g.free > 0), out = B.groups.filter((g) => g.free <= 0);
+      const group = (g, gi) => `<div class="owed-card bk-card ${g.free > 0 ? 'ready' : ''}">
+        <div class="oc-head">
+          <div class="oc-who"><b><i class="sw" style="background:${esc(g.hex)}"></i>${esc(g.product)} · ${esc(g.color)} ${esc(g.size)}</b>
+            <small>${g.people.length} client${g.people.length === 1 ? '' : 's'} waiting</small></div>
+          ${g.free > 0 ? `<span class="pill ok">Back · ${g.free} in stock</span>` : '<span class="pill unpaid">Still sold out</span>'}
+        </div>
+        <div class="bk-people">${g.people.map((p, pi) => `<div class="bk-person">
+          <div><b dir="auto">${esc(p.name)}</b><small><span dir="ltr">${esc(p.phone)}</span> · asked ${ageLabel(daysAgo(p.created_at))}${daysAgo(p.created_at) ? ' ago' : ''}</small></div>
+          <div class="bk-acts">${g.free > 0 ? `<button class="btn sm wa" data-tell="${gi}:${pi}">${icon.wa}Tell them</button>` : ''}
+            <button class="icon-btn sm" data-drop="${gi}:${pi}" aria-label="Remove ${esc(p.name)}">${icon.x}</button></div>
+        </div>`).join('')}</div>
+        ${g.free <= 0 ? `<button class="btn sm block" data-restock="${gi}">${icon.plus}Restock ${esc(g.color)} ${esc(g.size)} (${g.people.length} waiting)</button>` : ''}
+      </div>`;
+      $('[data-body]', sh).innerHTML = `
+        ${!B.groups.length ? '<div class="empty"><b>🔔 Nobody is waiting</b>When a size is sold out, clients can tap “Tell me when it’s back” in your catalog. They show up here.</div>' : ''}
+        ${ready.length ? `<div class="label bk-lbl">Back in stock — tell them</div>${ready.map((g) => group(g, B.groups.indexOf(g))).join('')}` : ''}
+        ${out.length ? `<div class="label bk-lbl">Still sold out</div>${out.map((g) => group(g, B.groups.indexOf(g))).join('')}` : ''}
+        ${B.done.length ? `<button class="btn sm ghost block so-toggle" data-done>${showDone ? 'Hide' : 'Show'} told & removed (${B.done.length})</button>
+        ${showDone ? B.done.map((d, i) => `<div class="so-closed"><div><b dir="auto">${esc(d.name)}</b> <small>${esc(d.product)} · ${esc(d.color)} ${esc(d.size)}</small></div>
+          <span class="so-dec"><span class="pill ${d.status === 'told' ? 'paid' : ''}">${d.status === 'told' ? 'Told' : 'Removed'}</span><button class="btn sm ghost" data-undo="${i}">Undo</button></span></div>`).join('') : ''}` : ''}`;
+      const pick = (v) => { const [gi, pi] = v.split(':').map(Number); return [B.groups[gi], B.groups[gi].people[pi]]; };
+      $$('[data-tell]', sh).forEach((b) => (b.onclick = async () => {
+        const [g, p] = pick(b.dataset.tell);
+        window.open(`https://wa.me/${waDigits(p.phone)}?text=${encodeURIComponent(backMessage(g, p))}`, '_blank');
+        try {
+          after(await setStatus([p.id], 'told'));
+          toast('ok', `${p.name} marked as told`, `${g.color} ${g.size}`, 5000, { label: 'Undo', run: () => setStatus([p.id], 'waiting').then(after).catch((e) => toast('err', e.message)) });
+        } catch (e) { toast('err', e.message); }
+      }));
+      $$('[data-drop]', sh).forEach((b) => (b.onclick = async () => {
+        const [g, p] = pick(b.dataset.drop);
+        try {
+          after(await setStatus([p.id], 'dropped'));
+          toast('ok', `${p.name} removed`, `${g.color} ${g.size}`, 5000, { label: 'Undo', run: () => setStatus([p.id], 'waiting').then(after).catch((e) => toast('err', e.message)) });
+        } catch (e) { toast('err', e.message); }
+      }));
+      $$('[data-restock]', sh).forEach((b) => (b.onclick = () => {
+        const g = B.groups[+b.dataset.restock];
+        closeSheet(); S.view = 'stock'; S.pid = g.product_id; renderShell();
+        openRestock(g.product_id, false, { [g.key]: g.people.length });
+      }));
+      const td = $('[data-done]', sh); if (td) td.onclick = () => { showDone = !showDone; paint(); };
+      $$('[data-undo]', sh).forEach((b) => (b.onclick = async () => {
+        try { after(await setStatus([B.done[+b.dataset.undo].id], 'waiting')); } catch (e) { toast('err', e.message); }
       }));
     };
     load();
@@ -2392,6 +2467,7 @@
       const v = new URL(url, location.origin).searchParams.get('view');
       if (v === 'owed' && S.data) return openOwed();
       if (v === 'orders' && S.data) return openShopOrders();
+      if (v === 'back' && S.data) return openBackRequests();
       if (v === 'restock' && S.data) { S.view = 'stock'; renderShell(); return openRestockPlan(); }
       if (['todo', 'wholesale', 'sales', 'clients', 'stock'].includes(v) && S.data) { S.view = v; if (v === 'todo') S.todo = null; renderShell(); }
     } catch { /* ignore */ }
@@ -3422,7 +3498,8 @@
       <div class="row stack-sm" style="align-items:flex-end">
         <div class="field"><label>Hold ordered pieces for (hours, 0 = don't hold)</label><input class="input num" type="number" min="0" data-k="catalog_hold_hours" value="${esc(st.catalog_hold_hours ?? '24')}" />
           <div class="hint">While you answer, those pieces don't show on the catalog, so nobody else orders the last one.</div></div>
-        <div class="field" style="flex:0 0 auto"><button class="btn" data-cat-orders>🛍️ Catalog orders${S.data.stats.shop_orders_new ? ` · ${S.data.stats.shop_orders_new} new` : ''}</button></div>
+        <div class="field cat-btns" style="flex:0 0 auto"><button class="btn" data-cat-orders>🛍️ Catalog orders${S.data.stats.shop_orders_new ? ` · ${S.data.stats.shop_orders_new} new` : ''}</button>
+          <button class="btn" data-cat-back>🔔 Waiting for sizes${(() => { const n = Object.values(S.data.stats.back_waiting || {}).reduce((a, x) => a + x, 0); return n ? ` · ${n}` : ''; })()}</button></div>
       </div>
       <div class="plist cat-plist">${all.filter((x) => !x.archived).map((x) => `<div class="pitem">
         <div class="pi-main"><b>${esc(x.name)}</b><small>${x.catalog === 0 ? 'Hidden from the catalog' : 'In the catalog'} · <span data-cat-count="${x.id}">…</span></small></div>
@@ -3495,6 +3572,7 @@
     const rm = $('[data-logo-rm]', sh);
     if (rm) rm.onclick = () => { logo = ''; $('[data-logo-prev]', sh).innerHTML = '<img src="/brand/mark.png" alt="">'; rm.remove(); };
     $('[data-cat-orders]', sh).onclick = () => openShopOrders();
+    $('[data-cat-back]', sh).onclick = () => openBackRequests();
     $('[data-save]', sh).onclick = async () => {
       const body = { logo, ws_show_stock: $('[data-ws-stock]', sh).checked ? '1' : '0',
         catalog_on: $('[data-cat-on]', sh).checked ? '1' : '0', catalog_few_left: $('[data-cat-few]', sh).checked ? '1' : '0' };
@@ -3788,6 +3866,11 @@
         toast('ok', `🛍️ ${soNew === 1 ? 'New catalog order' : soNew + ' new catalog orders'}`, 'Tap to see it and make the sale', 8000, { label: 'Open', run: () => openShopOrders() });
       }
       if (fresh.stats.shop_orders_new !== S.data.stats.shop_orders_new && S.onOrdersChange) S.onOrdersChange();
+      // a size clients asked for is back (after a restock on the other phone, a cancelled sale…)
+      if ((fresh.stats.back_ready || 0) > (S.data.stats.back_ready || 0)) {
+        toast('ok', '🔔 A size clients asked for is back', 'Tap to tell them on WhatsApp', 8000, { label: 'Open', run: () => openBackRequests() });
+      }
+      if (JSON.stringify(fresh.stats.back_waiting) !== JSON.stringify(S.data.stats.back_waiting) && S.onBackChange) S.onBackChange();
       const changed = fresh.stock.filter((r) => {
         const old = S.data.stock.find((o) => o.color_id === r.color_id && o.size_id === r.size_id);
         return !old || old.qty !== r.qty;
@@ -3831,7 +3914,10 @@
       // opened from a notification or a shared list link: /?view=todo
       const v = new URLSearchParams(location.search).get('view');
       if (['todo', 'wholesale', 'sales', 'clients'].includes(v)) { S.view = v; history.replaceState(null, '', '/'); }
-      if (v === 'owed' || v === 'restock' || v === 'orders') { history.replaceState(null, '', '/'); setTimeout(() => (v === 'owed' ? openOwed() : v === 'orders' ? openShopOrders() : openRestockPlan()), 400); }
+      if (['owed', 'restock', 'orders', 'back'].includes(v)) {
+        history.replaceState(null, '', '/');
+        setTimeout(() => ({ owed: openOwed, orders: openShopOrders, back: openBackRequests, restock: openRestockPlan })[v](), 400);
+      }
       S.enter = true;
       renderShell();
       const a = alerts();
