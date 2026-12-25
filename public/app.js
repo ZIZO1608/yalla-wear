@@ -412,10 +412,11 @@
         <button class="btn sm" data-edit-product>${icon.edit}Edit</button>
       </div>
       ${grid}
-      <div class="section-head">
+      <div class="section-head stock-head">
         <div class="section-title">Alerts</div>
         <div class="section-actions">
           <button class="btn sm" id="btn-history">${icon.clock}History</button>
+          <button class="btn sm plan-btn" id="btn-plan">📋 What to order${stats.restock_now ? `<span class="badge">${stats.restock_now}</span>` : ''}</button>
           <button class="btn sm primary" id="btn-restock">${icon.box}Restock</button>
         </div>
       </div>
@@ -435,6 +436,7 @@
     $$('.cell').forEach((b) => (b.onclick = () => openCellActions(Number(b.dataset.c), Number(b.dataset.s))));
     $('#btn-restock').onclick = () => openRestock(pid);
     $('#btn-history').onclick = openHistory;
+    $('#btn-plan').onclick = () => openRestockPlan();
     const on = $('.prod-tab.on');
     if (on) on.scrollIntoView({ block: 'nearest', inline: 'center' });
   }
@@ -475,6 +477,7 @@
   }
   function wireMoneyBox() {
     $$('[data-money]').forEach((b) => (b.onclick = () => {
+      if (b.dataset.money === 'unpaid') return openOwed();
       S.salesStatus = b.dataset.money; S.salesQ = ''; S.sales = []; S.enter = true; S.view = 'sales';
       window.scrollTo(0, 0); renderShell();
     }));
@@ -698,7 +701,7 @@
   }
 
   // ---------- RESTOCK ----------
-  function openRestock(pid, opening = false) {
+  function openRestock(pid, opening = false, prefill = null) {
     pid = pid || currentPid();
     if (!pid) return toast('err', 'Add a product first');
     const rc = { cur: productById(pid).cost_currency || 'SYP', by: 'none' };
@@ -709,7 +712,7 @@
         <p class="muted" style="margin:-4px 0 12px;font-size:14px">${esc(p.name)} — type how many <b>new</b> pieces arrived. Empty = none.</p>
         ${colors.length && sizes.length ? `<div style="overflow-x:auto"><table class="restock-grid">
           <thead><tr><th></th>${colors.map((c) => `<th><i class="sw" style="background:${esc(c.hex)}"></i>${esc(shortName(c.name))}</th>`).join('')}</tr></thead>
-          <tbody>${sizes.map((s) => `<tr><th>${esc(s.name === 'ONE SIZE' ? '1SZ' : s.name)}</th>${colors.map((c) => `<td><input type="number" min="0" inputmode="numeric" placeholder="·" data-c="${c.id}" data-s="${s.id}"></td>`).join('')}</tr>`).join('')}</tbody>
+          <tbody>${sizes.map((s) => `<tr><th>${esc(s.name === 'ONE SIZE' ? '1SZ' : s.name)}</th>${colors.map((c) => `<td><input type="number" min="0" inputmode="numeric" placeholder="·" data-c="${c.id}" data-s="${s.id}" value="${prefill && prefill[`${c.id}:${s.id}`] ? prefill[`${c.id}:${s.id}`] : ''}"></td>`).join('')}</tr>`).join('')}</tbody>
         </table></div>
         <div class="ed-block cost-block" style="margin-top:14px">
           <div class="ed-head"><span class="label">Cost per piece of this batch (optional)</span></div>
@@ -1193,6 +1196,166 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   }
 
+  // ---------- who owes money: one card per client / wholesaler, with a ready reminder message ----------
+  const remLabel = (iso) => { const d = daysAgo(iso); return d === 0 ? 'Reminded today' : d === 1 ? 'Reminded yesterday' : `Reminded ${d} days ago`; };
+  function owedMessage(g) {
+    const c = cur();
+    return [
+      `مرحبا ${g.contact_name || g.name} 👋`,
+      'A friendly reminder from Yalla Wear 🖤 · تذكير لطيف من يلا وير',
+      '',
+      ...g.items.map((i) => `• ${i.no} (${dateOnly(i.created_at)}): ${fmt(i.balance)} ${c}${i.paid_amount > 0 ? ` left of ${fmt(i.total)}` : ''}`),
+      '',
+      `Left to pay · المبلغ المتبقي: ${fmt(g.owed)} ${c}`,
+      'Thank you! · شكراً 🙏',
+    ].join('\n');
+  }
+  async function openOwed() {
+    const sh = openSheet(`${sheetHead('Who owes money')}<div data-body>${'<div class="skel sm"></div>'.repeat(4)}</div>`, { wide: true, onClose: () => { S.onMoneyChange = null; } });
+    let O = null;
+    const load = async () => { try { O = await api('/api/owed'); if (sh.isConnected) paint(); } catch (e) { $('[data-body]', sh).innerHTML = `<p class="muted">${esc(e.message)}</p>`; } };
+    S.onMoneyChange = load;
+    const paint = () => {
+      const c = esc(cur());
+      $('[data-body]', sh).innerHTML = !O.groups.length ? '<div class="empty"><b>🎉 Nobody owes money</b>Every sale and wholesale order is paid.</div>' : `
+        <div class="owed-sum">
+          <div><small>Still to collect</small><b class="num">${fmt(O.amount)} <small>${c}</small></b></div>
+          <div class="os-side">${O.groups.length} ${O.groups.length === 1 ? 'person' : 'people'} · ${O.count} unpaid${O.late ? `<span class="pill unpaid">${O.late} waiting ${O.remind_days}+ days</span>` : ''}</div>
+        </div>
+        ${O.groups.map((g, gi) => `<div class="owed-card ${O.remind_days && g.days >= O.remind_days ? 'late' : ''}">
+          <div class="oc-head">
+            <div class="oc-who"><b dir="auto">${esc(g.name)}</b><small>${g.type === 'wholesaler' ? 'Wholesaler' : 'Client'}${g.phone ? ' · ' + esc(g.phone) : g.instagram ? ' · @' + esc(g.instagram) : ' · no contact saved'}</small></div>
+            <div class="oc-amt"><b class="num">${fmt(g.owed)}</b><small>${g.days === 0 ? 'today' : `waiting ${ageLabel(g.days)}`}</small></div>
+          </div>
+          <div class="oc-items">${g.items.map((i) => `<button class="oc-item" data-open="${i.kind}:${i.id}">
+            <span>${i.no} · ${dateOnly(i.created_at)}</span><span class="num">${fmt(i.balance)}${i.paid_amount > 0 ? ` <small>of ${fmt(i.total)}</small>` : ''} ${icon.chevron}</span></button>`).join('')}</div>
+          <div class="oc-foot">
+            <small class="oc-rem ${g.reminded_at ? '' : 'never'}">${g.reminded_at ? remLabel(g.reminded_at) : 'Not reminded yet'}</small>
+            <div class="oc-btns">
+              ${g.phone ? `<button class="btn sm wa" data-wa="${gi}">${icon.wa}Remind</button>` : ''}
+              ${g.instagram ? `<button class="btn sm ig" data-ig="${gi}">${icon.ig}${g.phone ? '' : 'Remind'}</button>` : ''}
+              <button class="btn sm" data-copy="${gi}" aria-label="Copy the message">${icon.share}${g.phone || g.instagram ? '' : 'Copy message'}</button>
+            </div>
+          </div>
+        </div>`).join('')}`;
+      const mark = async (g, channel) => {
+        try { O = await api('/api/owed/reminded', { body: { items: g.items.map((i) => ({ kind: i.kind, id: i.id })), channel } }); if (sh.isConnected) paint(); } catch { /* the message was still opened */ }
+      };
+      $$('[data-wa]', sh).forEach((b) => (b.onclick = () => { const g = O.groups[+b.dataset.wa]; window.open(`https://wa.me/${waDigits(g.phone)}?text=${encodeURIComponent(owedMessage(g))}`, '_blank'); mark(g, 'whatsapp'); }));
+      $$('[data-ig]', sh).forEach((b) => (b.onclick = () => {
+        const g = O.groups[+b.dataset.ig];
+        copyText(owedMessage(g)); toast('ok', 'Message copied 📋', 'Paste it in their Instagram chat');
+        window.open(`https://ig.me/m/${encodeURIComponent(g.instagram)}`, '_blank'); mark(g, 'instagram');
+      }));
+      $$('[data-copy]', sh).forEach((b) => (b.onclick = () => { const g = O.groups[+b.dataset.copy]; copyText(owedMessage(g)); toast('ok', 'Message copied 📋', 'Paste it in the chat'); mark(g, 'copy'); }));
+      $$('[data-open]', sh).forEach((b) => (b.onclick = () => {
+        const [kind, id] = b.dataset.open.split(':');
+        (kind === 'sale' ? openSaleDetail(+id) : openWsOrder(+id)).catch((e) => toast('err', e.message));
+      }));
+    };
+    load();
+  }
+
+  // ---------- what to order: from how fast each size sells ----------
+  async function openRestockPlan() {
+    const sh = openSheet(`${sheetHead('What to order')}<div data-body>${'<div class="skel sm"></div>'.repeat(5)}</div>`, { wide: true });
+    let P = null;
+    const Q = {};
+    const keyOf = (i) => `${i.color_id}:${i.size_id}`;
+    const load = async () => {
+      try {
+        P = await api('/api/restock-plan');
+        for (const k of Object.keys(Q)) delete Q[k];
+        for (const i of P.items) Q[keyOf(i)] = i.suggest;
+        if (sh.isConnected) paint();
+      } catch (e) { $('[data-body]', sh).innerHTML = `<p class="muted">${esc(e.message)}</p>`; }
+    };
+    const chosen = () => P.items.filter((i) => Q[keyOf(i)] > 0);
+    const totals = () => {
+      const list = chosen();
+      const pcs = list.reduce((t, i) => t + Q[keyOf(i)], 0);
+      const cost = list.reduce((t, i) => t + (i.unit_cost == null ? 0 : i.unit_cost * Q[keyOf(i)]), 0);
+      const missing = list.some((i) => i.unit_cost == null);
+      return { pcs, cost, missing };
+    };
+    const paintTotals = () => {
+      const t = totals();
+      const el = $('[data-plan-total]', sh);
+      if (el) el.innerHTML = `<b class="num">${fmt(t.pcs)} pcs</b>${t.cost ? `<small>≈ ${fmt(t.cost)} ${esc(cur())}${t.missing ? ' + pieces with no cost' : ''}</small>` : t.missing && t.pcs ? '<small>Add product costs to see the price</small>' : ''}`;
+    };
+    const SECT = { now: ['Order now', 'Runs out before a new batch can arrive'], soon: ['Order soon', 'Runs out in the next couple of weeks'], later: ['Can wait', `Low for the next ${P ? P.cover_days : 30} days`] };
+    const paint = () => {
+      const intro = `<p class="muted plan-intro">From what sold in the last <b>${P.window_days} days</b> (shop + wholesale from stock). Orders last <b>${P.cover_days} days</b>; the supplier takes <b>${P.lead_days} days</b>. <button class="link-btn" data-plan-set>Change</button></p>`;
+      if (!P.items.length) {
+        $('[data-body]', sh).innerHTML = (P.window_days ? intro : '') + `<div class="empty"><b>${P.window_days ? 'Nothing to order right now 👌' : 'No sales yet'}</b>${P.window_days ? `Every size that sells has enough for the next ${P.cover_days + P.lead_days} days.` : 'Once things sell, this list shows what to order and how many.'}</div>`;
+        const ps = $('[data-plan-set]', sh); if (ps) ps.onclick = openPlanSettings;
+        return;
+      }
+      $('[data-body]', sh).innerHTML = intro + ['now', 'soon', 'later'].map((u) => {
+        const list = P.items.filter((i) => i.urgency === u);
+        if (!list.length) return '';
+        return `<div class="plan-sect ${u}"><div class="ps-head"><b>${SECT[u][0]}</b><small>${SECT[u][1]}</small></div>
+          ${list.map((i) => `<div class="plan-row">
+            <i class="sw" style="background:${esc(i.hex)}"></i>
+            <div class="pl-main"><b>${multi() ? esc(i.product) + ' · ' : ''}${esc(i.color)} ${esc(i.size)}</b>
+              <small>${i.qty <= 0 ? '<span class="neg">Sold out</span>' : `${i.qty} left · ~${i.days_left} day${i.days_left === 1 ? '' : 's'}`} · sells ${String(i.per_week).replace(/\.0$/, '')}/week</small></div>
+            <div class="pl-qty"><button class="pq-b" data-dec="${keyOf(i)}" aria-label="Less">−</button><input class="input num" data-q="${keyOf(i)}" type="number" min="0" inputmode="numeric" value="${Q[keyOf(i)]}" aria-label="How many to order" /><button class="pq-b" data-inc="${keyOf(i)}" aria-label="More">+</button></div>
+          </div>`).join('')}</div>`;
+      }).join('') + `
+        <div class="plan-foot">
+          <div class="pf-total" data-plan-total></div>
+          <div class="row"><button class="btn" data-plan-copy>${icon.share}Copy order</button><button class="btn primary" data-plan-in>${icon.box}It arrived — restock</button></div>
+        </div>`;
+      paintTotals();
+      $('[data-plan-set]', sh).onclick = openPlanSettings;
+      const setQ = (k, v) => { Q[k] = Math.max(0, Math.round(Number(v) || 0)); const inp = $(`[data-q="${k}"]`, sh); if (inp && Number(inp.value) !== Q[k]) inp.value = Q[k]; paintTotals(); };
+      $$('[data-q]', sh).forEach((inp) => (inp.oninput = () => setQ(inp.dataset.q, inp.value)));
+      $$('[data-inc]', sh).forEach((b) => (b.onclick = () => setQ(b.dataset.inc, (Q[b.dataset.inc] || 0) + 1)));
+      $$('[data-dec]', sh).forEach((b) => (b.onclick = () => setQ(b.dataset.dec, (Q[b.dataset.dec] || 0) - 1)));
+      $('[data-plan-copy]', sh).onclick = () => {
+        const list = chosen();
+        if (!list.length) return toast('err', 'Nothing to order', 'Every number is 0');
+        const byProd = new Map();
+        for (const i of list) {
+          if (!byProd.has(i.product)) byProd.set(i.product, new Map());
+          const colors = byProd.get(i.product);
+          if (!colors.has(i.color)) colors.set(i.color, []);
+          colors.get(i.color).push(`${i.size}×${Q[keyOf(i)]}`);
+        }
+        const lines = ['Yalla Wear order · طلبية يلا وير'];
+        for (const [prod, colors] of byProd) { lines.push('', prod); for (const [col, sizes] of colors) lines.push(`• ${col}: ${sizes.join(', ')}`); }
+        lines.push('', `Total: ${totals().pcs} pcs`);
+        copyText(lines.join('\n'));
+        toast('ok', 'Order copied 📋', 'Paste it in the chat with your supplier');
+      };
+      $('[data-plan-in]', sh).onclick = () => {
+        const list = chosen();
+        if (!list.length) return toast('err', 'Nothing to restock', 'Every number is 0');
+        const prefill = Object.fromEntries(list.map((i) => [keyOf(i), Q[keyOf(i)]]));
+        closeSheet(sh.parentElement);
+        openRestock(list[0].product_id, false, prefill);
+        if (new Set(list.map((i) => i.product_id)).size > 1) toast('ok', 'Filled in for you', 'Check the numbers, save, then tap the next product at the top');
+      };
+    };
+    const openPlanSettings = () => {
+      const st = S.data.settings;
+      const ps = openSheet(`${sheetHead('How much to order')}
+        <div class="field"><label>Order enough stock for (days)</label><input class="input num" type="number" min="1" data-cover value="${esc(st.restock_cover_days || 30)}" /><div class="hint">e.g. 30 = enough for a month</div></div>
+        <div class="field"><label>Your supplier takes (days)</label><input class="input num" type="number" min="0" data-lead value="${esc(st.restock_lead_days || 7)}" /><div class="hint">Sizes that run out sooner than this go under “Order now”</div></div>
+        <button class="btn primary block" data-save>Save</button>`);
+      $('[data-save]', ps).onclick = (e) => busy(e.currentTarget, async () => {
+        const cover = Math.round(Number($('[data-cover]', ps).value)), lead = Math.round(Number($('[data-lead]', ps).value));
+        if (!(cover >= 1)) return toast('err', 'At least 1 day');
+        if (!(lead >= 0)) return toast('err', 'Type how many days the supplier takes');
+        try {
+          const r = await api('/api/settings', { method: 'PUT', body: { restock_cover_days: cover, restock_lead_days: lead } });
+          S.data = r.state; closeSheet(); renderShell(); await load();
+        } catch (err) { toast('err', 'Could not save', err.message); }
+      });
+    };
+    load();
+  }
+
   // ---------- payments (sales and wholesale orders): part payments, who got the money ----------
   function holderName(h) { return h === 'shop' ? 'Shop cash' : cap(h); }
   function holders() { return [...new Set([...(S.users || []), S.me].filter(Boolean)), 'shop']; }
@@ -1369,7 +1532,7 @@
         });
       };
     };
-    const apply = (r) => { sale = r.sale; S.data = r.state; if (sh.isConnected) paint(); renderShell(); };
+    const apply = (r) => { sale = r.sale; S.data = r.state; if (sh.isConnected) paint(); renderShell(); S.onMoneyChange && S.onMoneyChange(); };
     const restoreSale = async () => {
       apply(await api(`/api/sales/${sale.id}/restore`, { body: {} }));
       toast('ok', 'Sale is back', `${invNo(sale.id)} · the pieces left stock again`);
@@ -2117,6 +2280,8 @@
   function openFromUrl(url) {
     try {
       const v = new URL(url, location.origin).searchParams.get('view');
+      if (v === 'owed' && S.data) return openOwed();
+      if (v === 'restock' && S.data) { S.view = 'stock'; renderShell(); return openRestockPlan(); }
       if (['todo', 'wholesale', 'sales', 'clients', 'stock'].includes(v) && S.data) { S.view = v; if (v === 'todo') S.todo = null; renderShell(); }
     } catch { /* ignore */ }
   }
@@ -2274,6 +2439,7 @@
       if (sh.isConnected) paint();
       refreshInvoice();
       renderShell(); // updates the badge, and the list when the Wholesale tab is open
+      S.onMoneyChange && S.onMoneyChange();
     };
     const setStatus = async (status, btn) => {
       if (['rejected', 'cancelled'].includes(status)) {
@@ -2817,7 +2983,7 @@
           <div class="kpi-value num ${f.owed.amount + f.owed.ws_amount ? 'warn-text' : ''}" style="margin:0">${fmt(f.owed.amount + f.owed.ws_amount)} <small>${c}</small></div>
           <div class="kpi-foot">${f.owed.count} shop sale${f.owed.count === 1 ? '' : 's'} (${fmt(f.owed.amount)})${f.owed.ws_count ? ` · ${f.owed.ws_count} wholesale order${f.owed.ws_count === 1 ? '' : 's'} (${fmt(f.owed.ws_amount)})` : ''} · all time</div>
           <div class="row" style="margin-top:12px;flex-wrap:wrap">
-            ${f.owed.count ? '<button class="btn sm" id="fin-owed" style="flex:0 0 auto">Clients who owe</button>' : ''}
+            ${f.owed.count ? '<button class="btn sm" id="fin-owed" style="flex:0 0 auto">Who owes · remind them</button>' : ''}
             ${f.owed.ws_count ? '<button class="btn sm" id="fin-ws-owed" style="flex:0 0 auto">Wholesale not paid</button>' : ''}
           </div>
         </div>
@@ -2840,7 +3006,7 @@
     $$('[data-setrate]', el).forEach((b) => (b.onclick = openRateEditor));
     $$('[data-setcost]', el).forEach((b) => (b.onclick = () => openProductEditor(+b.dataset.setcost)));
     const owed = $('#fin-owed');
-    if (owed) owed.onclick = () => { S.salesStatus = 'unpaid'; S.salesQ = ''; S.view = 'sales'; S.enter = true; window.scrollTo(0, 0); renderShell(); };
+    if (owed) owed.onclick = () => openOwed();
     const wsOwed = $('#fin-ws-owed');
     if (wsOwed) wsOwed.onclick = () => { S.view = 'wholesale'; S.enter = true; window.scrollTo(0, 0); renderShell(); };
     wirePartners(el, f);
@@ -3120,6 +3286,12 @@
       <div class="row">
         <div class="field"><label>Running out at (or less)</label><input class="input num" type="number" min="0" data-k="low_threshold" value="${esc(st.low_threshold)}" /></div>
         <div class="field"><label>Too many at (or more)</label><input class="input num" type="number" min="0" data-k="high_threshold" value="${esc(st.high_threshold)}" /></div>
+      </div>
+      <div class="label" style="margin-bottom:8px">Reminders & ordering</div>
+      <div class="row stack-sm">
+        <div class="field"><label>Nudge about unpaid sales after (days, 0 = never)</label><input class="input num" type="number" min="0" data-k="owed_remind_days" value="${esc(st.owed_remind_days)}" /></div>
+        <div class="field"><label>Order enough stock for (days)</label><input class="input num" type="number" min="1" data-k="restock_cover_days" value="${esc(st.restock_cover_days)}" /></div>
+        <div class="field"><label>Supplier takes (days)</label><input class="input num" type="number" min="0" data-k="restock_lead_days" value="${esc(st.restock_lead_days)}" /></div>
       </div>
       <div class="label" style="margin-bottom:8px">Receipt</div>
       <div class="row stack-sm">
@@ -3418,6 +3590,7 @@
       // opened from a notification or a shared list link: /?view=todo
       const v = new URLSearchParams(location.search).get('view');
       if (['todo', 'wholesale', 'sales', 'clients'].includes(v)) { S.view = v; history.replaceState(null, '', '/'); }
+      if (v === 'owed' || v === 'restock') { history.replaceState(null, '', '/'); setTimeout(() => (v === 'owed' ? openOwed() : openRestockPlan()), 400); }
       S.enter = true;
       renderShell();
       const a = alerts();

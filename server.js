@@ -198,6 +198,18 @@ CREATE INDEX IF NOT EXISTS idx_cash_moves_day ON cash_moves(on_date);
 `);
 // '' = split equally between the logins
 insertSetting.run('partner_split', '');
+// reminders for money owed, and the restock plan
+db.exec(`
+CREATE TABLE IF NOT EXISTS reminders (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('sale','ws_order')), ref_id INTEGER NOT NULL,
+  channel TEXT NOT NULL DEFAULT '', sent_at TEXT NOT NULL, sent_by TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_reminders_ref ON reminders(kind, ref_id);
+CREATE TABLE IF NOT EXISTS owed_alerts (kind TEXT NOT NULL, ref_id INTEGER NOT NULL, notified_at TEXT NOT NULL, PRIMARY KEY (kind, ref_id));
+CREATE TABLE IF NOT EXISTS restock_alerts (color_id INTEGER NOT NULL, size_id INTEGER NOT NULL, notified_at TEXT NOT NULL, PRIMARY KEY (color_id, size_id));
+`);
+insertSetting.run('owed_remind_days', '7'); // phones get a nudge when a payment has waited this many days (0 = never)
+insertSetting.run('restock_cover_days', '30'); // order enough to last this many days
+insertSetting.run('restock_lead_days', '7'); // how long the supplier takes
 // one time: every sale already marked paid becomes one payment for its total, received by whoever made the sale
 if (!db.prepare("SELECT 1 FROM settings WHERE key = 'payments_seeded'").get()) {
   db.transaction(() => {
@@ -459,10 +471,95 @@ function buildState() {
       unpaid_count: unpaid.n, unpaid_amount: unpaid.amount, best_seller: best,
       month_paid_count: monthPaid.n, month_paid_amount: monthPaid.amount, unpaid_oldest: unpaidOldest,
       ws_pending: db.prepare("SELECT COUNT(*) n FROM ws_orders WHERE status = 'pending'").get().n,
+      restock_now: restockPlan().items.filter((i) => i.urgency === 'now').length,
       // per person; '' = the whole team (orders to prepare and deliver)
       tasks_open: Object.fromEntries(db.prepare("SELECT assignee, COUNT(*) n FROM tasks WHERE status = 'open' GROUP BY assignee").all().map((r) => [r.assignee, r.n])),
     },
   };
+}
+
+// ---------- who owes money, and what to order ----------
+const pad4 = (id) => String(id).padStart(4, '0');
+const daysSince = (iso) => Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 86400000));
+// everyone who still owes money, one card per client / wholesaler, oldest debt first
+function owedList() {
+  const sales = db.prepare(`SELECT s.id, s.client_id, s.customer_name name, s.customer_phone phone, s.customer_instagram instagram, s.total, s.created_at,
+      ${PAID_SQL('sale', 's.id')} paid_amount
+    FROM sales s WHERE s.cancelled_at IS NULL AND s.paid = 0 AND s.total > 0`).all();
+  const ws = db.prepare(`SELECT o.id, o.wholesaler_id, w.business_name name, w.contact_name, w.phone, w.instagram, o.total, o.created_at,
+      ${PAID_SQL('ws_order', 'o.id')} paid_amount
+    FROM ws_orders o JOIN wholesalers w ON w.id = o.wholesaler_id
+    WHERE o.status IN ('accepted','production','ready','delivered') AND o.paid = 0 AND o.total > 0`).all();
+  const rem = Object.fromEntries(db.prepare('SELECT kind, ref_id, MAX(sent_at) last, COUNT(*) n FROM reminders GROUP BY kind, ref_id').all()
+    .map((r) => [`${r.kind}:${r.ref_id}`, r]));
+  const groups = new Map();
+  const add = (key, base, row, kind, no) => {
+    const r = rem[`${kind}:${row.id}`] || {};
+    const item = { kind, id: row.id, no, total: row.total, paid_amount: row.paid_amount, balance: row.total - row.paid_amount,
+      created_at: row.created_at, days: daysSince(row.created_at), reminded_at: r.last || null, reminders: r.n || 0 };
+    if (item.balance <= 0) return;
+    let g = groups.get(key);
+    if (!g) groups.set(key, (g = { key, ...base, owed: 0, items: [] }));
+    if (!g.phone && base.phone) g.phone = base.phone;
+    if (!g.instagram && base.instagram) g.instagram = base.instagram;
+    g.owed += item.balance;
+    g.items.push(item);
+  };
+  for (const x of sales) {
+    const key = x.client_id ? `c${x.client_id}` : `n${x.name.trim().toLowerCase()}|${x.phone}|${x.instagram}`;
+    add(key, { type: 'client', client_id: x.client_id, name: x.name, phone: x.phone, instagram: x.instagram }, x, 'sale', 'YW-' + pad4(x.id));
+  }
+  for (const x of ws) {
+    add(`w${x.wholesaler_id}`, { type: 'wholesaler', wholesaler_id: x.wholesaler_id, name: x.name, contact_name: x.contact_name, phone: x.phone, instagram: x.instagram },
+      x, 'ws_order', 'WS-' + pad4(x.id));
+  }
+  const list = [...groups.values()].map((g) => {
+    g.items.sort((a, b) => a.created_at.localeCompare(b.created_at));
+    g.days = g.items[0].days;
+    g.reminded_at = g.items.map((i) => i.reminded_at).filter(Boolean).sort().pop() || null;
+    return g;
+  }).sort((a, b) => b.days - a.days || b.owed - a.owed);
+  const lateDays = int(getSettings().owed_remind_days, 7);
+  return { groups: list, amount: list.reduce((t, g) => t + g.owed, 0), count: list.reduce((t, g) => t + g.items.length, 0),
+    late: lateDays > 0 ? list.filter((g) => g.days >= lateDays).length : 0, remind_days: lateDays };
+}
+
+// What to order: how fast each color/size sold lately (shop sales + wholesale taken from stock),
+// how many days the stock left will last, and how many to order to cover the next weeks.
+function restockPlan() {
+  const st = getSettings();
+  const cover = Math.max(1, int(st.restock_cover_days, 30)), lead = Math.max(0, int(st.restock_lead_days, 7));
+  const SOLD = "(reason IN ('sale','cancel') OR ws_order_id IS NOT NULL)";
+  const first = db.prepare(`SELECT MIN(created_at) t FROM movements WHERE ${SOLD}`).get().t;
+  const empty = { window_days: 0, cover_days: cover, lead_days: lead, items: [], total_pcs: 0, total_cost: 0, missing_cost: 0 };
+  if (!first) return empty;
+  // a young shop looks at what it has (at least a week), an older one at the last 30 days
+  const windowDays = Math.min(30, Math.max(7, Math.ceil((Date.now() - new Date(first).getTime()) / 86400000)));
+  const since = new Date(Date.now() - windowDays * 86400000).toISOString();
+  const sold = Object.fromEntries(db.prepare(`SELECT color_id, size_id, -SUM(delta) n FROM movements WHERE created_at >= ? AND ${SOLD}
+    GROUP BY color_id, size_id`).all(since).map((r) => [`${r.color_id}:${r.size_id}`, r.n]));
+  const rate = usdRate();
+  const rank = { now: 0, soon: 1, later: 2 };
+  const items = [];
+  for (const r of db.prepare(`SELECT st.color_id, st.size_id, st.qty, c.name color, c.hex, s.name size, p.id product_id, p.name product,
+      p.cost, p.cost_currency, p.print_front_cost, p.print_front_back_cost, p.sort psort, c.sort csort, s.sort ssort ${ACTIVE_STOCK}`).all()) {
+    const n = sold[`${r.color_id}:${r.size_id}`] || 0;
+    if (n <= 0) continue;
+    const perDay = n / windowDays;
+    const qty = Math.max(0, r.qty);
+    const daysLeft = qty / perDay;
+    const suggest = Math.ceil(perDay * (cover + lead)) - qty;
+    if (suggest <= 0) continue;
+    const unitCost = pieceCostSyp(r, 'none', rate);
+    items.push({ product_id: r.product_id, product: r.product, color_id: r.color_id, color: r.color, hex: r.hex, size_id: r.size_id, size: r.size,
+      qty: r.qty, sold: n, per_week: Math.round(perDay * 7 * 10) / 10, days_left: Math.floor(daysLeft), suggest,
+      urgency: daysLeft <= lead ? 'now' : daysLeft <= lead + 7 ? 'soon' : 'later', unit_cost: unitCost, sort: [r.psort, r.csort, r.ssort] });
+  }
+  items.sort((a, b) => rank[a.urgency] - rank[b.urgency] || a.days_left - b.days_left || b.sold - a.sold);
+  return { window_days: windowDays, cover_days: cover, lead_days: lead, items,
+    total_pcs: items.reduce((t, i) => t + i.suggest, 0),
+    total_cost: items.reduce((t, i) => t + (i.unit_cost == null ? 0 : i.unit_cost * i.suggest), 0),
+    missing_cost: items.filter((i) => i.unit_cost == null).length };
 }
 
 // ---------- app ----------
@@ -1433,11 +1530,28 @@ app.get('/api/export/clients.csv', auth, (req, res) => {
   res.send('﻿' + [head.join(','), ...body].join('\n'));
 });
 
+// ---- who owes money (reminders) and the restock plan ----
+app.get('/api/owed', auth, (req, res) => res.json(owedList()));
+// the WhatsApp / Instagram reminder was opened: remember when, so the list shows "reminded 2 days ago"
+app.post('/api/owed/reminded', auth, (req, res, next) => {
+  try {
+    const items = (Array.isArray(req.body.items) ? req.body.items : [])
+      .map((i) => ({ kind: i.kind === 'ws_order' ? 'ws_order' : i.kind === 'sale' ? 'sale' : null, id: int(i.id) })).filter((i) => i.kind && i.id);
+    if (!items.length) throw new HttpError(400, 'Nothing to remind');
+    const channel = ['whatsapp', 'instagram', 'copy'].includes(req.body.channel) ? req.body.channel : '';
+    const now = nowISO();
+    const ins = db.prepare('INSERT INTO reminders (kind, ref_id, channel, sent_at, sent_by) VALUES (?,?,?,?,?)');
+    db.transaction(() => { for (const i of items) ins.run(i.kind, i.id, channel, now, req.user); })();
+    res.json(owedList());
+  } catch (e) { next(e); }
+});
+app.get('/api/restock-plan', auth, (req, res) => res.json(restockPlan()));
+
 // ---- settings ----
 app.put('/api/settings', auth, (req, res, next) => {
   try {
     // usd_rate and own_print_cost_*: 0 means not set
-    const numeric = ['low_threshold', 'high_threshold', 'gift_wrap_price', 'ws_own_front', 'ws_own_front_back', 'usd_rate', 'own_print_cost_front', 'own_print_cost_front_back'];
+    const numeric = ['low_threshold', 'high_threshold', 'gift_wrap_price', 'ws_own_front', 'ws_own_front_back', 'usd_rate', 'own_print_cost_front', 'own_print_cost_front_back', 'owed_remind_days', 'restock_cover_days', 'restock_lead_days'];
     const text = ['currency', 'shop_phone', 'shop_instagram', 'receipt_note', 'logo', 'ws_welcome', 'ws_show_stock', 'design_user', 'print_user', 'design_phone', 'print_phone'];
     const up = db.prepare('UPDATE settings SET value = ? WHERE key = ?');
     db.transaction(() => {
@@ -1621,6 +1735,51 @@ if (!db.prepare("SELECT 1 FROM settings WHERE key = 'payments_seeded_ws'").get()
   })();
 }
 require('./tasks')({ app, db, auth, HttpError, int, str, nowISO, getSettings, users: Object.keys(USERS), hooks });
+
+// Once an hour (10:00–21:00 shop time) the phones get a nudge: payments waiting too long, and sizes to order now.
+// Each payment / size is announced once; a size can be announced again after it was restocked.
+function dailyNudges() {
+  if (!hooks.notify) return;
+  const hour = new Date().getHours();
+  if (hour < 10 || hour >= 21) return;
+  const team = Object.keys(USERS);
+  const fmtN = (n) => Number(n).toLocaleString('en-US');
+  const owed = owedList();
+  if (owed.remind_days > 0) {
+    const seen = new Set(db.prepare('SELECT kind, ref_id FROM owed_alerts').all().map((r) => `${r.kind}:${r.ref_id}`));
+    const late = [];
+    for (const g of owed.groups) for (const it of g.items) if (it.days >= owed.remind_days && !seen.has(`${it.kind}:${it.id}`)) late.push({ g, it });
+    if (late.length) {
+      const now = nowISO();
+      const ins = db.prepare('INSERT OR IGNORE INTO owed_alerts (kind, ref_id, notified_at) VALUES (?,?,?)');
+      db.transaction(() => { for (const x of late) ins.run(x.it.kind, x.it.id, now); })();
+      const names = [...new Map(late.map((x) => [x.g.key, x.g])).values()];
+      hooks.notify(team, { title: `💰 ${late.length === 1 ? '1 payment has' : late.length + ' payments have'} waited ${owed.remind_days}+ days`,
+        body: names.slice(0, 3).map((g) => `${g.name} owes ${fmtN(g.owed)}`).join(' · ') + (names.length > 3 ? ` · +${names.length - 3} more` : '') + ' — tap to remind them',
+        url: '/?view=owed', tag: 'owed' }).catch(() => {});
+    }
+  }
+  const nowItems = restockPlan().items.filter((i) => i.urgency === 'now');
+  const keyOf = (i) => `${i.color_id}:${i.size_id}`;
+  const nowKeys = new Set(nowItems.map(keyOf));
+  const alerted = db.prepare('SELECT color_id, size_id FROM restock_alerts').all();
+  db.transaction(() => {
+    for (const a of alerted) if (!nowKeys.has(`${a.color_id}:${a.size_id}`)) db.prepare('DELETE FROM restock_alerts WHERE color_id = ? AND size_id = ?').run(a.color_id, a.size_id);
+  })();
+  const was = new Set(alerted.map((a) => `${a.color_id}:${a.size_id}`));
+  const fresh = nowItems.filter((i) => !was.has(keyOf(i)));
+  if (fresh.length) {
+    const now = nowISO();
+    const ins = db.prepare('INSERT OR IGNORE INTO restock_alerts (color_id, size_id, notified_at) VALUES (?,?,?)');
+    db.transaction(() => { for (const i of fresh) ins.run(i.color_id, i.size_id, now); })();
+    hooks.notify(team, { title: `📦 Time to order ${fresh.length === 1 ? '1 size' : fresh.length + ' sizes'}`,
+      body: fresh.slice(0, 3).map((i) => `${i.product} ${i.color} ${i.size}: ${i.qty <= 0 ? 'sold out' : `~${i.days_left} days left`}`).join(' · ') + (fresh.length > 3 ? ` · +${fresh.length - 3} more` : ''),
+      url: '/?view=restock', tag: 'restock' }).catch(() => {});
+  }
+}
+const runNudges = () => { try { dailyNudges(); } catch (e) { console.warn('[yalla] nudges failed', e.message); } };
+setTimeout(runNudges, 60 * 1000).unref();
+setInterval(runNudges, 60 * 60 * 1000).unref();
 
 app.get('/healthz', (req, res) => { db.prepare('SELECT 1').get(); res.json({ ok: true }); });
 

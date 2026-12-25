@@ -73,6 +73,7 @@ module.exports = function tasks(ctx) {
     }));
   }
   const notifySoon = (usernames, payload) => { setImmediate(() => notify(usernames, payload).catch(() => {})); };
+  hooks.notify = notify; // server.js uses it for the owed / restock nudges
   const others = (user) => users.filter((u) => u !== user);
   const money = (n) => `${Number(n || 0).toLocaleString('en-US')} ${getSettings().currency || 'SYP'}`;
 
