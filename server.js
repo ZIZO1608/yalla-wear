@@ -1564,8 +1564,83 @@ function clientProfile(c) {
     pieces, printed, sizes, colors: favColors, every_days: everyDays,
     first_order_at: dates.length ? new Date(dates[0]).toISOString() : null,
     avg_order: c.orders ? Math.round(c.spent / c.orders) : 0, catalog,
+    winback_at: db.prepare('SELECT MAX(sent_at) at FROM winback_sends WHERE client_id = ? AND sent_at > ?').get(c.id, c.last_order_at || '').at || null,
   };
 }
+
+// ---- win-back: clients who stopped buying, with a ready "we miss you" message ----
+db.exec(`
+CREATE TABLE IF NOT EXISTS winback_sends (id INTEGER PRIMARY KEY, client_id INTEGER NOT NULL, channel TEXT NOT NULL DEFAULT '', sent_at TEXT NOT NULL, sent_by TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_winback_client ON winback_sends(client_id);
+CREATE TABLE IF NOT EXISTS winback_alerts (client_id INTEGER PRIMARY KEY, notified_at TEXT NOT NULL);
+`);
+insertSetting.run('winback_days', '60'); // no order for this long = quiet, worth a message (0 = off)
+insertSetting.run('winback_offer', ''); // optional line added to the message, e.g. "10% off this week"
+insertSetting.run('winback_offer_ar', '');
+const WINBACK_SNOOZE = 14; // after a message, a client waits this many days before showing as "to message" again
+const WINBACK_WINDOW = 30; // a sale this many days after a message counts as "came back"
+
+function winbackList() {
+  const st = getSettings();
+  const days = int(st.winback_days, 60);
+  const out = { days, offer: st.winback_offer || '', offer_ar: st.winback_offer_ar || '', snooze: WINBACK_SNOOZE, todo: [], messaged: [], came_back: null };
+  const day = 86400000;
+  // what the messages brought back in the last 90 days
+  const since = new Date(Date.now() - 90 * day).toISOString();
+  const sends = db.prepare(`SELECT ws.client_id, MAX(ws.sent_at) sent_at, c.name FROM winback_sends ws JOIN clients c ON c.id = ws.client_id
+    WHERE ws.sent_at >= ? GROUP BY ws.client_id`).all(since);
+  const back = [];
+  for (const s of sends) {
+    const until = new Date(new Date(s.sent_at).getTime() + WINBACK_WINDOW * day).toISOString();
+    const r = db.prepare('SELECT COUNT(*) n, COALESCE(SUM(total), 0) amount FROM sales WHERE client_id = ? AND cancelled_at IS NULL AND created_at > ? AND created_at <= ?')
+      .get(s.client_id, s.sent_at, until);
+    if (r.n) back.push({ id: s.client_id, name: s.name, amount: r.amount });
+  }
+  out.came_back = { messaged: sends.length, clients: back.length, amount: back.reduce((a, b) => a + b.amount, 0), names: back.sort((a, b) => b.amount - a.amount).slice(0, 5).map((b) => b.name) };
+  if (days <= 0) return out;
+
+  const R = spendRanks();
+  const cutoff = new Date(Date.now() - days * day).toISOString();
+  const lastSend = new Map(db.prepare('SELECT client_id, MAX(sent_at) at, COUNT(*) n FROM winback_sends GROUP BY client_id').all().map((r) => [r.client_id, r]));
+  const fresh = db.prepare('SELECT id, name, created_at FROM products WHERE archived = 0 AND catalog = 1 ORDER BY created_at DESC').all();
+  const held = heldPieces();
+  const sizeFree = db.prepare(`SELECT st.color_id, st.size_id, st.qty FROM stock st JOIN sizes s ON s.id = st.size_id JOIN colors c ON c.id = st.color_id
+    WHERE s.product_id = ? AND s.name = ? AND s.archived = 0 AND c.archived = 0`);
+  const usualOf = db.prepare(`SELECT i.product_id, i.product_name product, i.size_name size, SUM(i.qty) n FROM sale_items i JOIN sales s ON s.id = i.sale_id
+    JOIN products p ON p.id = i.product_id AND p.archived = 0
+    WHERE s.client_id = ? AND s.cancelled_at IS NULL GROUP BY i.product_id, i.size_name ORDER BY n DESC LIMIT 1`);
+  for (const row of db.prepare(`${CLIENT_STATS} WHERE c.archived = 0 GROUP BY c.id HAVING orders > 0 AND last_order_at < ?`).all(cutoff)) {
+    const c = withRank(row, R);
+    const ws = lastSend.get(c.id);
+    // only a message sent after their last order counts
+    const messagedAt = ws && ws.at > c.last_order_at ? ws.at : null;
+    const u = usualOf.get(c.id);
+    const usual = u ? { product_id: u.product_id, product: u.product, size: u.size,
+      in_stock: sizeFree.all(u.product_id, u.size).some((r) => r.qty - (held[`${r.color_id}:${r.size_id}`] || 0) > 0) } : null;
+    const item = { id: c.id, name: c.name, phone: c.phone, instagram: c.instagram, orders: c.orders, spent: c.spent, rank: c.rank, vip: c.vip,
+      last_order_at: c.last_order_at, days: daysSince(c.last_order_at), messaged_at: messagedAt, messages: ws ? ws.n : 0, usual,
+      new_products: fresh.filter((p) => p.created_at > c.last_order_at).slice(0, 3).map((p) => p.name) };
+    (messagedAt && daysSince(messagedAt) < WINBACK_SNOOZE ? out.messaged : out.todo).push(item);
+  }
+  out.todo.sort((a, b) => b.spent - a.spent || a.id - b.id);
+  out.messaged.sort((a, b) => (b.messaged_at > a.messaged_at ? 1 : -1));
+  return out;
+}
+
+app.get('/api/winback', auth, (req, res) => res.json(winbackList()));
+// the win-back message was opened: remember it, so the client moves to "messaged" for a while
+app.post('/api/winback/sent', auth, (req, res, next) => {
+  try {
+    const ids = [...new Set((Array.isArray(req.body.client_ids) ? req.body.client_ids : []).map((x) => int(x)).filter(Boolean))].slice(0, 200);
+    const found = ids.filter((id) => db.prepare('SELECT 1 FROM clients WHERE id = ?').get(id));
+    if (!found.length) throw new HttpError(400, 'No client to message');
+    const channel = ['whatsapp', 'instagram', 'copy'].includes(req.body.channel) ? req.body.channel : '';
+    const now = nowISO();
+    const ins = db.prepare('INSERT INTO winback_sends (client_id, channel, sent_at, sent_by) VALUES (?,?,?,?)');
+    db.transaction(() => { for (const id of found) ins.run(id, channel, now, req.user); })();
+    res.json(winbackList());
+  } catch (e) { next(e); }
+});
 
 app.get('/api/clients/:id', auth, (req, res) => {
   const found = clientById(int(req.params.id));
@@ -1661,8 +1736,8 @@ app.get('/api/restock-plan', auth, (req, res) => res.json(restockPlan()));
 app.put('/api/settings', auth, (req, res, next) => {
   try {
     // usd_rate and own_print_cost_*: 0 means not set
-    const numeric = ['low_threshold', 'high_threshold', 'gift_wrap_price', 'ws_own_front', 'ws_own_front_back', 'usd_rate', 'own_print_cost_front', 'own_print_cost_front_back', 'owed_remind_days', 'restock_cover_days', 'restock_lead_days', 'catalog_hold_hours'];
-    const text = ['currency', 'shop_phone', 'shop_instagram', 'receipt_note', 'logo', 'ws_welcome', 'ws_show_stock', 'design_user', 'print_user', 'design_phone', 'print_phone',
+    const numeric = ['low_threshold', 'high_threshold', 'gift_wrap_price', 'ws_own_front', 'ws_own_front_back', 'usd_rate', 'own_print_cost_front', 'own_print_cost_front_back', 'owed_remind_days', 'restock_cover_days', 'restock_lead_days', 'catalog_hold_hours', 'winback_days'];
+    const text = ['winback_offer', 'winback_offer_ar', 'currency', 'shop_phone', 'shop_instagram', 'receipt_note', 'logo', 'ws_welcome', 'ws_show_stock', 'design_user', 'print_user', 'design_phone', 'print_phone',
       'catalog_on', 'catalog_phone', 'catalog_instagram', 'catalog_note', 'catalog_note_ar', 'catalog_few_left'];
     const up = db.prepare('UPDATE settings SET value = ? WHERE key = ?');
     db.transaction(() => {
@@ -2263,6 +2338,7 @@ function dailyNudges() {
         url: '/?view=owed', tag: 'owed' }).catch(() => {});
     }
   }
+  winbackAlerts(team, fmtN);
   const nowItems = restockPlan().items.filter((i) => i.urgency === 'now');
   const keyOf = (i) => `${i.color_id}:${i.size_id}`;
   const nowKeys = new Set(nowItems.map(keyOf));
@@ -2280,6 +2356,27 @@ function dailyNudges() {
       body: fresh.slice(0, 3).map((i) => `${i.product} ${i.color} ${i.size}: ${i.qty <= 0 ? 'sold out' : `~${i.days_left} days left`}`).join(' · ') + (fresh.length > 3 ? ` · +${fresh.length - 3} more` : ''),
       url: '/?view=restock', tag: 'restock' }).catch(() => {});
   }
+}
+// A client who just went quiet is announced once; after they order again they can be announced again later.
+function winbackAlerts(team, fmtN) {
+  const W = winbackList();
+  if (W.days <= 0) return;
+  const quiet = new Set([...W.todo, ...W.messaged].map((c) => c.id));
+  const seen = new Set();
+  db.transaction(() => {
+    for (const a of db.prepare('SELECT client_id FROM winback_alerts').all()) {
+      if (quiet.has(a.client_id)) seen.add(a.client_id); else db.prepare('DELETE FROM winback_alerts WHERE client_id = ?').run(a.client_id);
+    }
+  })();
+  const fresh = W.todo.filter((c) => !seen.has(c.id));
+  if (!fresh.length) return;
+  const now = nowISO();
+  const ins = db.prepare('INSERT OR IGNORE INTO winback_alerts (client_id, notified_at) VALUES (?,?)');
+  db.transaction(() => { for (const c of fresh) ins.run(c.id, now); })();
+  hooks.notify(team, { title: `👋 ${fresh.length === 1 ? '1 client has' : fresh.length + ' clients have'} gone quiet`,
+    body: fresh.slice(0, 3).map((c) => `${c.name} (spent ${fmtN(c.spent)})`).join(' · ') + (fresh.length > 3 ? ` · +${fresh.length - 3} more` : '')
+      + ` — no order in ${W.days}+ days. Tap to send a message`,
+    url: '/?view=winback', tag: 'winback' }).catch(() => {});
 }
 const runNudges = () => { try { dailyNudges(); } catch (e) { console.warn('[yalla] nudges failed', e.message); } };
 setTimeout(runNudges, 60 * 1000).unref();

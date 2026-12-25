@@ -1297,6 +1297,98 @@
     load();
   }
 
+  // ---------- win-back: quiet clients, each with a ready "we miss you" message ----------
+  const sentLabel = (iso) => { const d = daysAgo(iso); return d === 0 ? 'Messaged today' : d === 1 ? 'Messaged yesterday' : `Messaged ${d} days ago`; };
+  function winbackMessage(c, W) {
+    const first = c.name.split(' ')[0];
+    const lines = [`مرحبا ${first} 👋 Hi ${first}!`, 'We miss you at Yalla Wear 🖤 · اشتقنالك بيلا وير'];
+    if (c.new_products.length) lines.push(`New since your last order · وصل جديد: ${c.new_products.join(', ')}`);
+    if (c.usual && c.usual.in_stock) lines.push(`Your size ${c.usual.size} in ${c.usual.product} is in stock · قياسك ${c.usual.size} متوفر`);
+    if (W.offer || W.offer_ar) lines.push(`🎁 ${[W.offer, W.offer_ar].filter(Boolean).join(' · ')}`);
+    if (S.data.settings.catalog_on !== '0') lines.push(`Have a look · شوف الجديد: ${location.origin}/shop`);
+    return lines.join('\n');
+  }
+  async function openWinback(focusId) {
+    const sh = openSheet(`${sheetHead('Win back quiet clients')}<div data-body>${'<div class="skel sm"></div>'.repeat(4)}</div>`, { wide: true });
+    let W = null, showMessaged = false, focused = false;
+    const load = async () => { try { W = await api('/api/winback'); if (sh.isConnected) paint(); } catch (e) { $('[data-body]', sh).innerHTML = `<p class="muted">${esc(e.message)}</p>`; } };
+    const card = (c, i, list) => `<div class="owed-card wb-card ${list === 'messaged' ? 'sent' : ''}" data-wb-card="${c.id}">
+      <div class="oc-head">
+        <button class="oc-who" data-wb-client="${c.id}"><b dir="auto">${esc(c.name)}${c.vip ? ` <span class="vip-tag">👑 #${c.rank}</span>` : ''}</b>
+          <small>${c.orders} order${c.orders === 1 ? '' : 's'} · last ${lastLabel(c.last_order_at)}${c.phone ? ' · ' + esc(c.phone) : c.instagram ? ' · @' + esc(c.instagram) : ' · no contact saved'}</small></button>
+        <div class="oc-amt"><b class="num">${fmt(c.spent)}</b><small>spent · ${esc(cur())}</small></div>
+      </div>
+      ${c.usual || c.new_products.length ? `<div class="wb-hints">
+        ${c.usual ? `<span class="${c.usual.in_stock ? 'ok' : ''}">Usually ${esc(c.usual.size)} ${esc(c.usual.product)} · ${c.usual.in_stock ? 'in stock ✓' : 'sold out'}</span>` : ''}
+        ${c.new_products.length ? `<span class="new">New since: ${c.new_products.map(esc).join(', ')}</span>` : ''}
+      </div>` : ''}
+      <div class="oc-foot">
+        <small class="oc-rem ${c.messaged_at ? '' : 'never'}">${c.messaged_at ? sentLabel(c.messaged_at) : c.messages ? 'Messaged before last order' : 'Not messaged yet'}</small>
+        <div class="oc-btns">
+          ${c.phone ? `<button class="btn sm wa" data-wa="${list}:${i}">${icon.wa}Message</button>` : ''}
+          ${c.instagram ? `<button class="btn sm ig" data-ig="${list}:${i}">${icon.ig}${c.phone ? '' : 'Message'}</button>` : ''}
+          <button class="btn sm" data-copy="${list}:${i}" aria-label="Copy the message">${icon.share}${c.phone || c.instagram ? '' : 'Copy message'}</button>
+        </div>
+      </div>
+    </div>`;
+    const paint = () => {
+      const c$ = esc(cur()), B = W.came_back;
+      const result = B && B.messaged ? `<div class="wb-result">Last 90 days: messaged <b>${B.messaged}</b> · <b>${B.clients}</b> came back${B.clients ? ` and spent <b class="num">${fmt(B.amount)}</b> ${c$}` : ''}${B.names.length ? `<small>${B.names.map(esc).join(', ')}</small>` : ''}</div>` : '';
+      if (W.days <= 0) {
+        $('[data-body]', sh).innerHTML = `${result}<div class="empty"><b>Win-back is off</b>Set "Client is quiet after" in Settings → Reminders to turn it on.</div>`;
+        return;
+      }
+      const offerBox = `<div class="wb-offer">
+        <label>Add an offer to the message (optional)</label>
+        <div class="row stack-sm">
+          <input class="input" data-offer maxlength="120" placeholder="e.g. 10% off this week" value="${esc(W.offer)}" />
+          <input class="input" data-offer-ar maxlength="120" dir="rtl" placeholder="مثلاً خصم ١٠٪ هالأسبوع" value="${esc(W.offer_ar)}" />
+          <button class="btn sm" data-offer-save hidden>Save</button>
+        </div>
+      </div>`;
+      $('[data-body]', sh).innerHTML = `
+        <div class="owed-sum">
+          <div><small>To message</small><b class="num">${W.todo.length} <small>${W.todo.length === 1 ? 'client' : 'clients'}</small></b></div>
+          <div class="os-side">No order in ${W.days}+ days · biggest spenders first</div>
+        </div>
+        ${result}${offerBox}
+        ${W.todo.length ? W.todo.map((c, i) => card(c, i, 'todo')).join('') : `<div class="empty"><b>🎉 Nobody to message</b>${W.messaged.length ? 'Everyone quiet got a message lately.' : `Clients who haven't ordered in ${W.days}+ days show here.`}</div>`}
+        ${W.messaged.length ? `<button class="wb-more" data-wb-more>${showMessaged ? '▾' : '▸'} Messaged in the last ${W.snooze} days · ${W.messaged.length}</button>
+          ${showMessaged ? W.messaged.map((c, i) => card(c, i, 'messaged')).join('') : ''}` : ''}`;
+      const pick = (ref) => { const [list, i] = ref.split(':'); return W[list][+i]; };
+      const mark = async (c, channel) => {
+        try { W = await api('/api/winback/sent', { body: { client_ids: [c.id], channel } }); if (sh.isConnected) paint(); } catch { /* the message was still opened */ }
+      };
+      $$('[data-wa]', sh).forEach((b) => (b.onclick = () => { const c = pick(b.dataset.wa); window.open(`https://wa.me/${waDigits(c.phone)}?text=${encodeURIComponent(winbackMessage(c, W))}`, '_blank'); mark(c, 'whatsapp'); }));
+      $$('[data-ig]', sh).forEach((b) => (b.onclick = () => {
+        const c = pick(b.dataset.ig);
+        copyText(winbackMessage(c, W)); toast('ok', 'Message copied 📋', 'Paste it in their Instagram chat');
+        window.open(`https://ig.me/m/${encodeURIComponent(c.instagram)}`, '_blank'); mark(c, 'instagram');
+      }));
+      $$('[data-copy]', sh).forEach((b) => (b.onclick = () => { const c = pick(b.dataset.copy); copyText(winbackMessage(c, W)); toast('ok', 'Message copied 📋', 'Paste it in the chat'); mark(c, 'copy'); }));
+      $$('[data-wb-client]', sh).forEach((b) => (b.onclick = () => openClient(+b.dataset.wbClient)));
+      const more = $('[data-wb-more]', sh); if (more) more.onclick = () => { showMessaged = !showMessaged; paint(); };
+      const en = $('[data-offer]', sh), ar = $('[data-offer-ar]', sh), save = $('[data-offer-save]', sh);
+      const dirty = () => { save.hidden = en.value.trim() === W.offer && ar.value.trim() === W.offer_ar; };
+      en.oninput = dirty; ar.oninput = dirty;
+      save.onclick = async () => {
+        try {
+          const r = await api('/api/settings', { method: 'PUT', body: { winback_offer: en.value.trim(), winback_offer_ar: ar.value.trim() } });
+          S.data = r.state; W.offer = en.value.trim(); W.offer_ar = ar.value.trim(); save.hidden = true;
+          toast('ok', 'Offer saved', W.offer || W.offer_ar ? 'It goes in every win-back message' : 'Messages go without an offer');
+        } catch (e) { toast('err', 'Could not save', e.message); }
+      };
+      // opened from a client page: bring that client into view
+      if (focusId && !focused) {
+        focused = true;
+        if (!W.todo.some((c) => c.id === focusId) && W.messaged.some((c) => c.id === focusId)) { showMessaged = true; paint(); return; }
+        const el = $(`[data-wb-card="${focusId}"]`, sh);
+        if (el) { el.classList.add('focus'); el.scrollIntoView({ block: 'center' }); }
+      }
+    };
+    load();
+  }
+
   // ---------- catalog orders: sent from /shop, waiting to become sales ----------
   const hoursAgo = (iso) => (Date.now() - new Date(iso).getTime()) / 3600000;
   const agoLabel = (iso) => { const h = hoursAgo(iso); return h < 1 ? `${Math.max(1, Math.round(h * 60))} min ago` : h < 24 ? `${Math.floor(h)} h ago` : `${Math.floor(h / 24)} day${h < 48 ? '' : 's'} ago`; };
@@ -1932,7 +2024,8 @@
   }
 
   // ---------- CLIENTS ----------
-  const QUIET_DAYS = 60; // no order for this long = quiet
+  // no order for this long = quiet (Settings → win-back days; 60 when win-back is off)
+  const quietDays = () => { const d = Number(S.data && S.data.settings.winback_days); return d > 0 ? d : 60; };
   const lastLabel = (iso) => { const d = daysAgo(iso); return d === 0 ? 'today' : d === 1 ? 'yesterday' : d < 60 ? `${d} days ago` : d < 365 ? `${Math.round(d / 30)} months ago` : 'over a year ago'; };
   const everyLabel = (d) => (d <= 1 ? 'every day or two' : d < 14 ? `every ~${d} days` : d < 60 ? `every ~${Math.round(d / 7)} weeks` : `every ~${Math.round(d / 30)} months`);
   function clientTags(c) {
@@ -1941,7 +2034,7 @@
     if (c.vip) t.push(['vip', `👑 VIP · #${c.rank}`]);
     if (c.orders >= 3) t.push(['regular', 'Regular']);
     else if (c.orders === 1 && d != null && d <= 30) t.push(['new', 'New client']);
-    if (d != null && d >= QUIET_DAYS) t.push(['quiet', `Quiet · ${lastLabel(c.last_order_at).replace(' ago', '')}`]);
+    if (d != null && d >= quietDays()) t.push(['quiet', `Quiet · ${lastLabel(c.last_order_at).replace(' ago', '')}`]);
     if (c.unpaid_count) t.push(['owes', `Owes ${fmt(c.unpaid_amount)}`]);
     return t;
   }
@@ -1995,22 +2088,23 @@
     let list = matchClients(S.clients, S.clientsQ);
     if (S.clientsFilter === 'unpaid') list = list.filter((c) => c.unpaid_count > 0);
     if (S.clientsFilter === 'vip') list = list.filter((c) => c.vip).sort((a, b) => a.rank - b.rank);
-    if (S.clientsFilter === 'quiet') list = list.filter((c) => c.last_order_at && daysAgo(c.last_order_at) >= QUIET_DAYS).sort((a, b) => b.spent - a.spent);
-    const emptyText = { vip: ['No VIPs yet', 'Your 20 best clients by money spent show here.'], quiet: ['Nobody is quiet', `Clients who haven't ordered in ${QUIET_DAYS}+ days show here.`],
+    if (S.clientsFilter === 'quiet') list = list.filter((c) => c.last_order_at && daysAgo(c.last_order_at) >= quietDays()).sort((a, b) => b.spent - a.spent);
+    const emptyText = { vip: ['No VIPs yet', 'Your 20 best clients by money spent show here.'], quiet: ['Nobody is quiet', `Clients who haven't ordered in ${quietDays()}+ days show here.`],
       unpaid: ['Nobody owes money', 'Every sale is paid.'] }[S.clientsFilter];
     if (!list.length) {
       el.innerHTML = `<div class="empty"><div class="em-ic">${icon.users}</div><b>${!S.clients.length ? 'No clients yet' : S.clientsQ ? 'No clients match' : emptyText ? emptyText[0] : 'No clients match'}</b>${!S.clients.length ? 'Every sale saves its client here. You can also tap <span style="color:var(--mint)">Add client</span>.' : S.clientsQ || !emptyText ? 'Try another name or number.' : emptyText[1]}</div>`;
       return;
     }
-    el.innerHTML = (S.clientsFilter === 'vip' ? '<p class="cl-filter-note">Your 20 best clients by money spent. Treat them well 🖤</p>' : S.clientsFilter === 'quiet' ? `<p class="cl-filter-note">No order in ${QUIET_DAYS}+ days — biggest spenders first. A message with a new drop can bring them back.</p>` : '')
+    el.innerHTML = (S.clientsFilter === 'vip' ? '<p class="cl-filter-note">Your 20 best clients by money spent. Treat them well 🖤</p>' : S.clientsFilter === 'quiet' ? `<p class="cl-filter-note">No order in ${quietDays()}+ days — biggest spenders first. A message with a new drop can bring them back.</p><button class="btn sm wb-open" data-wb-open>👋 Send win-back messages</button>` : '')
       + list.map((c) => `<button class="client ${c.vip ? 'is-vip' : ''}" data-cid="${c.id}">
       ${S.clientsFilter === 'vip' ? `<span class="rank ${c.rank <= 3 ? 'r' + c.rank : ''}">${c.rank}</span>` : ''}${avatar(c.name)}
       <div class="main"><div class="nm" dir="auto">${esc(c.name)}${c.vip && S.clientsFilter !== 'vip' ? ' <span class="vip-tag" title="Top 20 client">👑</span>' : ''}</div><div class="ct">${contactLine(c)}</div>
-        ${c.last_order_at ? `<div class="cl-last ${daysAgo(c.last_order_at) >= QUIET_DAYS ? 'quiet' : ''}">Last order ${lastLabel(c.last_order_at)}</div>` : ''}</div>
+        ${c.last_order_at ? `<div class="cl-last ${daysAgo(c.last_order_at) >= quietDays() ? 'quiet' : ''}">Last order ${lastLabel(c.last_order_at)}</div>` : ''}</div>
       <div class="amt">${c.orders ? `<b class="num">${fmt(c.spent)}</b><span class="muted">${c.orders} order${c.orders === 1 ? '' : 's'} · ${esc(cur())}</span>` : '<span class="pill new">No orders yet</span>'}
         ${c.unpaid_count ? `<span class="pill unpaid">Owes ${fmt(c.unpaid_amount)}</span>` : ''}</div>
     </button>`).join('');
     $$('[data-cid]', el).forEach((b) => (b.onclick = () => openClient(+b.dataset.cid)));
+    const wbo = $('[data-wb-open]', el); if (wbo) wbo.onclick = () => openWinback();
   }
 
   async function openClient(id) {
@@ -2044,6 +2138,7 @@
           ${P.catalog.orders ? `<button class="cc-row" data-cat-orders>🛍️ ${P.catalog.orders} catalog order${P.catalog.orders === 1 ? '' : 's'}${P.catalog.open ? ` <span class="pill unpaid">${P.catalog.open} waiting</span>` : ''}${icon.chevron}</button>` : ''}
           ${P.catalog.waiting.length ? `<button class="cc-row" data-cat-back>🔔 Waiting for ${P.catalog.waiting.map((w) => `${esc(w.product)} ${esc(w.color)} ${esc(w.size)}`).join(', ')}${icon.chevron}</button>` : ''}
         </div>` : ''}
+        ${c.orders && c.last_order_at && daysAgo(c.last_order_at) >= quietDays() && Number(S.data.settings.winback_days) > 0 ? `<div class="cl-cat"><button class="cc-row" data-winback>👋 Send a win-back message${P && P.winback_at ? ` <span class="pill ok">${esc(sentLabel(P.winback_at))}</span>` : ''}${icon.chevron}</button></div>` : ''}
         ${c.phone || c.instagram ? `<div class="actions-grid cl-contact">
           ${c.phone ? `<a class="btn wa" href="https://wa.me/${waDigits(c.phone)}" target="_blank" rel="noopener">${icon.wa}${esc(c.phone)}</a>` : ''}
           ${c.instagram ? `<a class="btn ig" href="https://ig.me/m/${encodeURIComponent(c.instagram)}" target="_blank" rel="noopener">${icon.ig}@${esc(c.instagram)}</a>` : ''}
@@ -2064,6 +2159,7 @@
       $('[data-edit]', sh).onclick = () => openClientEditor(c, (saved) => { data.client = { ...data.client, ...saved }; paint(); });
       const co = $('[data-cat-orders]', sh); if (co) co.onclick = () => openShopOrders();
       const cb = $('[data-cat-back]', sh); if (cb) cb.onclick = () => openBackRequests();
+      const wb = $('[data-winback]', sh); if (wb) wb.onclick = () => openWinback(c.id);
       $('[data-remove]', sh).onclick = async () => {
         const ok = await confirmSheet(`Remove ${c.name}?`, 'They will be hidden from your clients. Their sales and receipts stay. If you sell to them again they come back.', 'Yes, remove', true);
         if (!ok) return;
@@ -2507,6 +2603,7 @@
       if (v === 'owed' && S.data) return openOwed();
       if (v === 'orders' && S.data) return openShopOrders();
       if (v === 'back' && S.data) return openBackRequests();
+      if (v === 'winback' && S.data) return openWinback();
       if (v === 'restock' && S.data) { S.view = 'stock'; renderShell(); return openRestockPlan(); }
       if (['todo', 'wholesale', 'sales', 'clients', 'stock'].includes(v) && S.data) { S.view = v; if (v === 'todo') S.todo = null; renderShell(); }
     } catch { /* ignore */ }
@@ -3519,6 +3616,10 @@
         <div class="field"><label>Order enough stock for (days)</label><input class="input num" type="number" min="1" data-k="restock_cover_days" value="${esc(st.restock_cover_days)}" /></div>
         <div class="field"><label>Supplier takes (days)</label><input class="input num" type="number" min="0" data-k="restock_lead_days" value="${esc(st.restock_lead_days)}" /></div>
       </div>
+      <div class="row stack-sm wb-set">
+        <div class="field"><label>Client is quiet after no order for (days, 0 = win-back off)</label><input class="input num" type="number" min="0" data-k="winback_days" value="${esc(st.winback_days)}" /></div>
+        <button class="btn" data-wb-settings>👋 Win-back messages</button>
+      </div>
       <div class="label" style="margin-bottom:8px">Online catalog</div>
       <div class="cat-box">
         <div class="cat-link"><b>${esc(location.host)}/shop</b><small data-cat-stats>Put this link in your Instagram bio</small></div>
@@ -3612,6 +3713,7 @@
     if (rm) rm.onclick = () => { logo = ''; $('[data-logo-prev]', sh).innerHTML = '<img src="/brand/mark.png" alt="">'; rm.remove(); };
     $('[data-cat-orders]', sh).onclick = () => openShopOrders();
     $('[data-cat-back]', sh).onclick = () => openBackRequests();
+    $('[data-wb-settings]', sh).onclick = () => openWinback();
     $('[data-save]', sh).onclick = async () => {
       const body = { logo, ws_show_stock: $('[data-ws-stock]', sh).checked ? '1' : '0',
         catalog_on: $('[data-cat-on]', sh).checked ? '1' : '0', catalog_few_left: $('[data-cat-few]', sh).checked ? '1' : '0' };
@@ -3953,9 +4055,9 @@
       // opened from a notification or a shared list link: /?view=todo
       const v = new URLSearchParams(location.search).get('view');
       if (['todo', 'wholesale', 'sales', 'clients'].includes(v)) { S.view = v; history.replaceState(null, '', '/'); }
-      if (['owed', 'restock', 'orders', 'back'].includes(v)) {
+      if (['owed', 'restock', 'orders', 'back', 'winback'].includes(v)) {
         history.replaceState(null, '', '/');
-        setTimeout(() => ({ owed: openOwed, orders: openShopOrders, back: openBackRequests, restock: openRestockPlan })[v](), 400);
+        setTimeout(() => ({ owed: openOwed, orders: openShopOrders, back: openBackRequests, restock: openRestockPlan, winback: () => openWinback() })[v](), 400);
       }
       S.enter = true;
       renderShell();
