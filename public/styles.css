@@ -1203,3 +1203,23 @@ section.wp { margin-bottom: 26px; padding: 0; }
   .stock-head .section-actions { width: 100%; }
   .stock-head .section-actions .btn { flex: 1 1 auto; padding-left: 10px; padding-right: 10px; }
 }
+
+/* ---------- online catalog (admin) ---------- */
+.cat-box { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 12px 14px; margin-bottom: 12px; }
+.cat-link { display: flex; flex-direction: column; margin-bottom: 10px; }
+.cat-link b { color: var(--mint); font-size: 16px; overflow-wrap: anywhere; }
+.cat-link small { color: var(--muted); font-size: 12px; }
+.cat-box .row { gap: 8px; }
+.cat-box .btn { flex: 1; }
+.cat-plist { margin-bottom: 16px; }
+.cph-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 10px; }
+.cph { position: relative; border-radius: 14px; overflow: hidden; background: var(--bg-2); border: 1px solid var(--line); display: flex; flex-direction: column; }
+.cph a { display: block; aspect-ratio: 4 / 5; }
+.cph img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cph-main { position: absolute; top: 6px; left: 6px; background: var(--mint); color: var(--bg); font-size: 10px; font-weight: 800; border-radius: 999px; padding: 2px 8px; }
+.cph-star, .cph-x { position: absolute; top: 6px; width: 32px; height: 32px; border-radius: 50%; border: 0; background: rgba(30, 29, 52, .82); color: #fff; font-size: 16px; display: grid; place-items: center; }
+.cph-star { left: 6px; color: var(--amber); }
+.cph-x { right: 6px; font-size: 20px; }
+.cph-col { border: 0; border-top: 1px solid var(--line); background: var(--surface); color: var(--text); padding: 8px; font-size: 13px; width: 100%; }
+#sheet-root .chip .sw { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--line-2); display: inline-block; }
+.cat-box a.btn { text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }

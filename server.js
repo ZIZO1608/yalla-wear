@@ -10,6 +10,7 @@ const Database = require('better-sqlite3');
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const RECEIPTS_DIR = path.join(DATA_DIR, 'receipts');
+const CATALOG_DIR = path.join(DATA_DIR, 'catalog');
 fs.mkdirSync(RECEIPTS_DIR, { recursive: true });
 
 // USERS="zaven:secret1,zohrab:secret2"
@@ -210,6 +211,23 @@ CREATE TABLE IF NOT EXISTS restock_alerts (color_id INTEGER NOT NULL, size_id IN
 insertSetting.run('owed_remind_days', '7'); // phones get a nudge when a payment has waited this many days (0 = never)
 insertSetting.run('restock_cover_days', '30'); // order enough to last this many days
 insertSetting.run('restock_lead_days', '7'); // how long the supplier takes
+// ---- public catalog (/shop): photos, descriptions, and what is in stock right now ----
+addColumn('products', 'catalog', 'INTEGER NOT NULL DEFAULT 1');
+addColumn('products', 'description', "TEXT NOT NULL DEFAULT ''");
+addColumn('products', 'description_ar', "TEXT NOT NULL DEFAULT ''");
+db.exec(`
+CREATE TABLE IF NOT EXISTS product_photos (
+  id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id), color_id INTEGER REFERENCES colors(id),
+  file TEXT NOT NULL, sort INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, created_by TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_product_photos ON product_photos(product_id, sort);
+CREATE TABLE IF NOT EXISTS shop_hits (day TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, kind));
+`);
+insertSetting.run('catalog_on', '1');
+insertSetting.run('catalog_phone', ''); // WhatsApp for orders; '' = the shop phone
+insertSetting.run('catalog_instagram', ''); // '' = the shop Instagram
+insertSetting.run('catalog_note', '');
+insertSetting.run('catalog_note_ar', '');
+insertSetting.run('catalog_few_left', '1'); // show "only 2 left" when a size is running out
 // one time: every sale already marked paid becomes one payment for its total, received by whoever made the sale
 if (!db.prepare("SELECT 1 FROM settings WHERE key = 'payments_seeded'").get()) {
   db.transaction(() => {
@@ -573,6 +591,7 @@ app.set('trust proxy', 'loopback, linklocal, uniquelocal');
 app.use('/api/sales/:id/receipt', express.json({ limit: '12mb' }));
 app.use('/api/ws-orders/:id/invoice', express.json({ limit: '12mb' }));
 app.use(['/api/ws-orders/:id/files', '/api/ws/orders/:id/files', '/api/ws/design-files', '/api/ws-orders/:id/design-files'], express.json({ limit: '12mb' }));
+app.use('/api/catalog/photos', express.json({ limit: '10mb' }));
 app.use(express.json({ limit: '3mb' }));
 app.use(cookieParser());
 
@@ -1552,7 +1571,8 @@ app.put('/api/settings', auth, (req, res, next) => {
   try {
     // usd_rate and own_print_cost_*: 0 means not set
     const numeric = ['low_threshold', 'high_threshold', 'gift_wrap_price', 'ws_own_front', 'ws_own_front_back', 'usd_rate', 'own_print_cost_front', 'own_print_cost_front_back', 'owed_remind_days', 'restock_cover_days', 'restock_lead_days'];
-    const text = ['currency', 'shop_phone', 'shop_instagram', 'receipt_note', 'logo', 'ws_welcome', 'ws_show_stock', 'design_user', 'print_user', 'design_phone', 'print_phone'];
+    const text = ['currency', 'shop_phone', 'shop_instagram', 'receipt_note', 'logo', 'ws_welcome', 'ws_show_stock', 'design_user', 'print_user', 'design_phone', 'print_phone',
+      'catalog_on', 'catalog_phone', 'catalog_instagram', 'catalog_note', 'catalog_note_ar', 'catalog_few_left'];
     const up = db.prepare('UPDATE settings SET value = ? WHERE key = ?');
     db.transaction(() => {
       for (const k of numeric) if (req.body[k] != null) {
@@ -1563,7 +1583,7 @@ app.put('/api/settings', auth, (req, res, next) => {
       for (const k of text) if (req.body[k] != null) {
         const v = String(req.body[k]);
         if (k === 'logo' && v && !/^data:image\/(png|jpeg|webp);base64,/.test(v)) throw new HttpError(400, 'Logo must be an image');
-        up.run(k === 'logo' ? v : v.slice(0, k === 'ws_welcome' ? 400 : 120), k);
+        up.run(k === 'logo' ? v : v.slice(0, k === 'ws_welcome' ? 400 : /^catalog_note/.test(k) ? 300 : 120), k);
       }
     })();
     res.json({ state: buildState() });
@@ -1618,6 +1638,174 @@ const sendReceiptFile = (ext, type) => (req, res) => {
 app.get('/r/:token/receipt.pdf', sendReceiptFile('pdf', 'application/pdf'));
 app.get('/r/:token/receipt.jpg', sendReceiptFile('jpg', 'image/jpeg'));
 app.get('/r/:token/og.jpg', sendReceiptFile('og.jpg', 'image/jpeg'));
+
+// ---- public catalog: /shop ----
+// Anyone with the link sees the products, prices and which sizes are in stock, and orders on WhatsApp / Instagram.
+// Never shows costs, wholesale prices or exact counts (only "only 2 left" when a size runs low, if that is on).
+const PHOTO_RE = /^[a-f0-9]{24}\.(jpg|png|webp)$/;
+const photoUrl = (file) => `/shop/img/${file}`;
+function shopData() {
+  const st = getSettings();
+  const low = Math.max(0, int(st.low_threshold, 1));
+  const few = st.catalog_few_left !== '0';
+  const photos = db.prepare('SELECT product_id, color_id, file FROM product_photos ORDER BY sort, id').all();
+  const products = [];
+  for (const p of db.prepare(`SELECT id, name, name_ar, price, printable, print_front, print_front_back, description, description_ar
+      FROM products WHERE archived = 0 AND catalog = 1 ORDER BY sort, id`).all()) {
+    const colors = db.prepare('SELECT id, name, name_ar, hex FROM colors WHERE product_id = ? AND archived = 0 ORDER BY sort, id').all(p.id);
+    const sizes = db.prepare('SELECT id, name FROM sizes WHERE product_id = ? AND archived = 0 ORDER BY sort, id').all(p.id);
+    if (!colors.length || !sizes.length) continue;
+    // per color, per size: -1 = in stock, 0 = sold out, n = only n left
+    const stock = {};
+    let inStock = 0;
+    for (const r of db.prepare('SELECT st.color_id, st.size_id, st.qty FROM stock st JOIN colors c ON c.id = st.color_id WHERE c.product_id = ?').all(p.id)) {
+      (stock[r.color_id] ||= {})[r.size_id] = r.qty <= 0 ? 0 : few && r.qty <= low ? r.qty : -1;
+      if (r.qty > 0 && colors.some((c) => c.id === r.color_id) && sizes.some((z) => z.id === r.size_id)) inStock++;
+    }
+    products.push({ ...p, printable: !!p.printable, colors, sizes, stock, sold_out: !inStock,
+      photos: photos.filter((x) => x.product_id === p.id).map((x) => ({ url: photoUrl(x.file), color_id: x.color_id })) });
+  }
+  return {
+    shop: { name: 'Yalla Wear', phone: st.catalog_phone || st.shop_phone || '', instagram: cleanInstagram(st.catalog_instagram || st.shop_instagram || ''),
+      note: st.catalog_note || '', note_ar: st.catalog_note_ar || '', currency: st.currency || 'SYP', logo: st.logo ? '/shop/logo' : '' },
+    products,
+  };
+}
+app.get('/api/shop', (req, res) => {
+  if (getSettings().catalog_on === '0') return res.status(404).json({ error: 'The catalog is closed' });
+  res.setHeader('Cache-Control', 'no-cache');
+  res.json(shopData());
+});
+// visits and order taps, counted per day (shown in Settings)
+app.post('/api/shop/hit', (req, res) => {
+  const kind = ['view', 'order', 'ask'].includes(req.body && req.body.kind) ? req.body.kind : null;
+  if (kind) db.prepare('INSERT INTO shop_hits (day, kind, n) VALUES (?, ?, 1) ON CONFLICT (day, kind) DO UPDATE SET n = n + 1').run(localDay(), kind);
+  res.json({ ok: true });
+});
+app.get('/shop/img/:file', (req, res) => {
+  if (!PHOTO_RE.test(req.params.file)) return res.status(404).end();
+  const file = path.join(CATALOG_DIR, req.params.file);
+  if (!fs.existsSync(file)) return res.status(404).end();
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.sendFile(file);
+});
+app.get('/shop/logo', (req, res) => {
+  const m = /^data:(image\/(?:png|jpeg|webp));base64,(.+)$/.exec(getSettings().logo || '');
+  if (!m) return res.redirect('/brand/logo-lockup.png');
+  res.setHeader('Content-Type', m[1]);
+  res.setHeader('Cache-Control', 'no-cache');
+  res.send(Buffer.from(m[2], 'base64'));
+});
+app.get('/shop', (req, res) => {
+  const st = getSettings();
+  const base = `${req.protocol}://${req.get('host')}`;
+  if (st.catalog_on === '0') {
+    return res.status(404).send('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Yalla Wear</title><body style="background:#2E2D4C;color:#F2F5F1;font-family:system-ui;display:grid;place-items:center;min-height:90vh;text-align:center"><div><h2>The shop is closed for now</h2><p>المتجر مغلق حالياً</p></div>');
+  }
+  // a shared product link (/shop?p=12) previews that product
+  const data = shopData();
+  const prod = data.products.find((x) => x.id === int(req.query.p)) || null;
+  const pic = (prod && prod.photos[0]) || data.products.map((x) => x.photos[0]).find(Boolean);
+  const title = prod ? `${prod.name} · Yalla Wear` : 'Yalla Wear · Shop';
+  const desc = prod ? `${Number(prod.price).toLocaleString('en-US')} ${data.shop.currency}${prod.sold_out ? ' · sold out' : ' · in stock'} — order on WhatsApp`
+    : (st.catalog_note || 'See what is in stock and order on WhatsApp · شوف الموجود واطلب عالواتساب');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.send(`<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#2E2D4C">
+<title>${escHtml(title)}</title>
+<meta name="description" content="${escHtml(desc)}">
+<meta property="og:type" content="website"><meta property="og:site_name" content="Yalla Wear">
+<meta property="og:title" content="${escHtml(title)}"><meta property="og:description" content="${escHtml(desc)}">
+<meta property="og:image" content="${base}${pic ? pic.url : '/brand/logo-lockup.png'}">
+<meta property="og:url" content="${base}/shop${prod ? '?p=' + prod.id : ''}">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/brand/icon-512.png"><link rel="apple-touch-icon" href="/brand/icon-512.png">
+<link rel="stylesheet" href="/shop.css">
+</head><body>
+<div id="shop"><div class="sh-load"><img src="/brand/logo-lockup.png" alt="Yalla Wear"></div></div>
+<div id="sheet"></div><div id="toast"></div>
+<script>window.SHOP_OPEN = ${prod ? prod.id : 'null'};</script>
+<script src="/shop.js"></script>
+</body></html>`);
+});
+
+// ---- catalog admin (photos, descriptions, show / hide) ----
+function catalogAdmin() {
+  const since = (d) => localDay(new Date(Date.now() - (d - 1) * 86400000));
+  const sum = (kind, d) => db.prepare('SELECT COALESCE(SUM(n),0) n FROM shop_hits WHERE kind = ? AND day >= ?').get(kind, since(d)).n;
+  return {
+    photos: db.prepare('SELECT id, product_id, color_id, file, sort FROM product_photos ORDER BY product_id, sort, id').all().map((x) => ({ ...x, url: photoUrl(x.file) })),
+    stats: { views7: sum('view', 7), orders7: sum('order', 7), asks7: sum('ask', 7), views30: sum('view', 30), orders30: sum('order', 30) },
+  };
+}
+const photoOf = (id) => {
+  const ph = db.prepare('SELECT * FROM product_photos WHERE id = ?').get(id);
+  if (!ph) throw new HttpError(404, 'Photo not found');
+  return ph;
+};
+const colorOk = (productId, colorId) => colorId == null || !!db.prepare('SELECT 1 FROM colors WHERE id = ? AND product_id = ?').get(colorId, productId);
+app.get('/api/catalog', auth, (req, res) => res.json(catalogAdmin()));
+app.put('/api/catalog/products/:id', auth, (req, res, next) => {
+  try {
+    const id = int(req.params.id);
+    const p = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
+    if (!p) throw new HttpError(404, 'Product not found');
+    const b = req.body || {};
+    db.prepare('UPDATE products SET catalog = ?, description = ?, description_ar = ? WHERE id = ?').run(
+      b.catalog == null ? p.catalog : (b.catalog ? 1 : 0),
+      b.description == null ? p.description : String(b.description).trim().slice(0, 500),
+      b.description_ar == null ? p.description_ar : String(b.description_ar).trim().slice(0, 500), id);
+    res.json({ state: buildState() });
+  } catch (e) { next(e); }
+});
+app.post('/api/catalog/photos', auth, (req, res, next) => {
+  try {
+    const b = req.body || {};
+    const productId = int(b.product_id);
+    if (!db.prepare('SELECT 1 FROM products WHERE id = ?').get(productId)) throw new HttpError(404, 'Product not found');
+    const colorId = b.color_id ? int(b.color_id) : null;
+    if (!colorOk(productId, colorId)) throw new HttpError(400, 'Unknown color');
+    if (db.prepare('SELECT COUNT(*) n FROM product_photos WHERE product_id = ?').get(productId).n >= 16) throw new HttpError(400, '16 photos per product at most');
+    const m = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(String(b.data || ''));
+    if (!m) throw new HttpError(400, 'JPG, PNG or WEBP only');
+    const buf = Buffer.from(m[2], 'base64');
+    if (buf.length > 6 * 1024 * 1024) throw new HttpError(400, 'That photo is too big');
+    const magic = { jpeg: buf[0] === 0xff && buf[1] === 0xd8, png: buf.slice(0, 4).toString('hex') === '89504e47', webp: buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP' };
+    if (!magic[m[1]]) throw new HttpError(400, 'That file is not a real image');
+    fs.mkdirSync(CATALOG_DIR, { recursive: true });
+    const file = `${crypto.randomBytes(12).toString('hex')}.${m[1] === 'jpeg' ? 'jpg' : m[1]}`;
+    fs.writeFileSync(path.join(CATALOG_DIR, file), buf);
+    const sort = db.prepare('SELECT COALESCE(MAX(sort),0)+1 n FROM product_photos WHERE product_id = ?').get(productId).n;
+    db.prepare('INSERT INTO product_photos (product_id, color_id, file, sort, created_at, created_by) VALUES (?,?,?,?,?,?)').run(productId, colorId, file, sort, nowISO(), req.user);
+    res.json(catalogAdmin());
+  } catch (e) { next(e); }
+});
+app.post('/api/catalog/photos/:id/delete', auth, (req, res, next) => {
+  try {
+    const ph = photoOf(int(req.params.id));
+    db.prepare('DELETE FROM product_photos WHERE id = ?').run(ph.id);
+    fs.rm(path.join(CATALOG_DIR, ph.file), { force: true }, () => {});
+    res.json(catalogAdmin());
+  } catch (e) { next(e); }
+});
+// the first photo is the one on the product card
+app.post('/api/catalog/photos/:id/main', auth, (req, res, next) => {
+  try {
+    const ph = photoOf(int(req.params.id));
+    const min = db.prepare('SELECT COALESCE(MIN(sort),0) n FROM product_photos WHERE product_id = ?').get(ph.product_id).n;
+    db.prepare('UPDATE product_photos SET sort = ? WHERE id = ?').run(min - 1, ph.id);
+    res.json(catalogAdmin());
+  } catch (e) { next(e); }
+});
+app.post('/api/catalog/photos/:id/color', auth, (req, res, next) => {
+  try {
+    const ph = photoOf(int(req.params.id));
+    const colorId = req.body.color_id ? int(req.body.color_id) : null;
+    if (!colorOk(ph.product_id, colorId)) throw new HttpError(400, 'Unknown color');
+    db.prepare('UPDATE product_photos SET color_id = ? WHERE id = ?').run(colorId, ph.id);
+    res.json(catalogAdmin());
+  } catch (e) { next(e); }
+});
 app.get('/r/:token', (req, res) => {
   const sale = publicSale(req.params.token);
   res.setHeader('X-Robots-Tag', 'noindex');

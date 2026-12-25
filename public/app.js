@@ -574,6 +574,7 @@
         <div class="row" style="margin-top:10px"><input class="input" data-size-custom placeholder="Other size (e.g. 38, 10Y)" autocapitalize="characters" /><button class="btn" data-add-size style="flex:0 0 auto">Add</button></div>
       </div>
 
+      ${p ? `<button class="btn block" data-photos style="margin-bottom:10px">📸 Photos & online catalog</button>` : '<p class="muted" style="font-size:12px;margin:0 0 10px">After you create it, add photos for the online catalog from this screen.</p>'}
       <button class="btn primary block" data-save>${p ? 'Save changes' : 'Create product'}</button>
       ${p ? `<button class="btn danger block" data-archive style="margin-top:10px">Remove ${esc(p.name)}</button>
         <p class="muted" style="font-size:12px;text-align:center;margin:8px 0 0">Removing hides it from stock and new sales. Old sales and receipts stay. You can restore it from Settings.</p>` : ''}`, { wide: true });
@@ -684,6 +685,8 @@
         if (!p && E.colors.length && E.sizes.length) setTimeout(() => openRestock(r.product_id, true), 350);
       } catch (err) { toast('err', 'Could not save', err.message); e.target.disabled = false; }
     };
+    const ph = $('[data-photos]', sh);
+    if (ph) ph.onclick = () => openCatalogProduct(pid);
     const arch = $('[data-archive]', sh);
     if (arch) arch.onclick = async () => {
       const pcs = totalOf(pid);
@@ -3293,6 +3296,24 @@
         <div class="field"><label>Order enough stock for (days)</label><input class="input num" type="number" min="1" data-k="restock_cover_days" value="${esc(st.restock_cover_days)}" /></div>
         <div class="field"><label>Supplier takes (days)</label><input class="input num" type="number" min="0" data-k="restock_lead_days" value="${esc(st.restock_lead_days)}" /></div>
       </div>
+      <div class="label" style="margin-bottom:8px">Online catalog</div>
+      <div class="cat-box">
+        <div class="cat-link"><b>${esc(location.host)}/shop</b><small data-cat-stats>Put this link in your Instagram bio</small></div>
+        <div class="row"><button class="btn sm" data-cat-copy>Copy link</button><button class="btn sm" data-cat-share>Share</button><a class="btn sm" href="/shop" target="_blank" rel="noopener">Open</a></div>
+      </div>
+      <label class="switch" style="margin-bottom:10px"><span>Catalog is open (anyone with the link sees it)</span><input type="checkbox" data-cat-on ${st.catalog_on === '0' ? '' : 'checked'} /></label>
+      <label class="switch" style="margin-bottom:12px"><span>Show “only 2 left” when a size is running out</span><input type="checkbox" data-cat-few ${st.catalog_few_left === '0' ? '' : 'checked'} /></label>
+      <div class="row stack-sm">
+        <div class="field"><label>WhatsApp for orders</label><input class="input" data-k="catalog_phone" value="${esc(st.catalog_phone || '')}" placeholder="${esc(st.shop_phone || '+963 …')}" inputmode="tel" /></div>
+        <div class="field"><label>Instagram for orders</label><input class="input" data-k="catalog_instagram" value="${esc(st.catalog_instagram || '')}" placeholder="${esc(st.shop_instagram || '@yallawear')}" autocapitalize="none" /></div>
+      </div>
+      <div class="row stack-sm">
+        <div class="field"><label>Note on top (optional)</label><input class="input" data-k="catalog_note" value="${esc(st.catalog_note || '')}" maxlength="300" placeholder="e.g. Delivery all over Damascus" /></div>
+        <div class="field"><label>Arabic note</label><input class="input ar" dir="rtl" data-k="catalog_note_ar" value="${esc(st.catalog_note_ar || '')}" maxlength="300" placeholder="مثلاً توصيل لكل دمشق" /></div>
+      </div>
+      <div class="plist cat-plist">${all.filter((x) => !x.archived).map((x) => `<div class="pitem">
+        <div class="pi-main"><b>${esc(x.name)}</b><small>${x.catalog === 0 ? 'Hidden from the catalog' : 'In the catalog'} · <span data-cat-count="${x.id}">…</span></small></div>
+        <button class="btn sm" data-cat-p="${x.id}">📸 Photos</button></div>`).join('')}</div>
       <div class="label" style="margin-bottom:8px">Receipt</div>
       <div class="row stack-sm">
         <div class="field"><label>Shop phone</label><input class="input" data-k="shop_phone" value="${esc(st.shop_phone)}" placeholder="+963 …" inputmode="tel" /></div>
@@ -3335,6 +3356,15 @@
       <a class="btn block" href="/api/backup" download style="margin-top:10px">${icon.down}Download backup (all stock + sales)</a>`, { wide: true });
 
     $('[data-copy-portal]', sh).onclick = () => { copyText(portalLink()); toast('ok', 'Portal link copied 📋'); };
+    $('[data-cat-copy]', sh).onclick = () => { copyText(shopLink()); toast('ok', 'Catalog link copied 📋', 'Paste it in your Instagram bio or a chat'); };
+    $('[data-cat-share]', sh).onclick = () => shareShop();
+    $$('[data-cat-p]', sh).forEach((b) => (b.onclick = () => openCatalogProduct(+b.dataset.catP)));
+    api('/api/catalog').then((C) => {
+      if (!sh.isConnected) return;
+      const s7 = C.stats;
+      $('[data-cat-stats]', sh).textContent = `Last 7 days: ${s7.views7} visit${s7.views7 === 1 ? '' : 's'} · ${s7.orders7} order${s7.orders7 === 1 ? '' : 's'} sent${s7.asks7 ? ` · ${s7.asks7} asked about a size` : ''}`;
+      $$('[data-cat-count]', sh).forEach((el) => { const n = C.photos.filter((x) => x.product_id === +el.dataset.catCount).length; el.textContent = n ? `${n} photo${n === 1 ? '' : 's'}` : 'no photos yet'; });
+    }).catch(() => {});
     $('[data-notif]', sh).onclick = (e) => (S.pushOn ? openPushSheet() : enablePush(e.currentTarget));
     $('[data-newp]', sh).onclick = () => { closeSheet(); openProductEditor(); };
     $$('[data-editp]', sh).forEach((b) => (b.onclick = () => { closeSheet(); S.pid = +b.dataset.editp; openProductEditor(+b.dataset.editp); }));
@@ -3352,11 +3382,101 @@
     const rm = $('[data-logo-rm]', sh);
     if (rm) rm.onclick = () => { logo = ''; $('[data-logo-prev]', sh).innerHTML = '<img src="/brand/mark.png" alt="">'; rm.remove(); };
     $('[data-save]', sh).onclick = async () => {
-      const body = { logo, ws_show_stock: $('[data-ws-stock]', sh).checked ? '1' : '0' };
+      const body = { logo, ws_show_stock: $('[data-ws-stock]', sh).checked ? '1' : '0',
+        catalog_on: $('[data-cat-on]', sh).checked ? '1' : '0', catalog_few_left: $('[data-cat-few]', sh).checked ? '1' : '0' };
       $$('[data-k]', sh).forEach((i) => (body[i.dataset.k] = i.value));
       try { const r = await api('/api/settings', { method: 'PUT', body }); S.data = r.state; S.pdfCache.clear(); closeSheet(); refreshView(); toast('ok', 'Settings saved'); }
       catch (e) { toast('err', e.message); }
     };
+  }
+
+  // ---------- online catalog (/shop) ----------
+  const shopLink = (pid) => `${location.origin}/shop${pid ? '?p=' + pid : ''}`;
+  async function shareShop(pid) {
+    const url = shopLink(pid), p = pid ? productById(pid) : null;
+    if (navigator.share) { try { await navigator.share({ title: p ? `${p.name} · Yalla Wear` : 'Yalla Wear', url }); return; } catch { return; } }
+    copyText(url); toast('ok', 'Link copied 📋', url);
+  }
+  // phone photos are big: make them at most 1400 px and a JPG before sending
+  function photoData(file) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const k = Math.min(1, 1400 / Math.max(img.width, img.height));
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+        const g = c.getContext('2d');
+        g.fillStyle = '#ffffff'; g.fillRect(0, 0, c.width, c.height);
+        g.drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(img.src);
+        resolve(c.toDataURL('image/jpeg', 0.85));
+      };
+      img.onerror = () => reject(new Error(`Could not read ${file.name}`));
+      img.src = URL.createObjectURL(file);
+    });
+  }
+  async function openCatalogProduct(pid) {
+    const sh = openSheet(`${sheetHead('Photos & catalog')}<div data-body>${'<div class="skel sm"></div>'.repeat(3)}</div>`, { wide: true });
+    let C;
+    try { C = await api('/api/catalog'); } catch (e) { $('[data-body]', sh).innerHTML = `<p class="muted">${esc(e.message)}</p>`; return; }
+    let forColor = '';
+    const paint = () => {
+      const p = productById(pid);
+      const colors = colorsOf(pid);
+      const photos = C.photos.filter((x) => x.product_id === pid);
+      const colorName = (id) => (colors.find((c) => c.id === id) || {}).name;
+      $('[data-body]', sh).innerHTML = `
+        <p class="muted" style="margin:-6px 0 12px;font-size:14px"><b style="color:var(--text)">${esc(p.name)}</b> on your online shop — <a href="${esc(shopLink(pid))}" target="_blank" rel="noopener" style="color:var(--mint)">open it</a></p>
+        <label class="switch" style="margin-bottom:14px"><span>Show ${esc(p.name)} in the catalog</span><input type="checkbox" data-cat ${p.catalog === 0 ? '' : 'checked'} /></label>
+        <div class="ed-head"><span class="label">Photos · ${photos.length}/16</span></div>
+        <p class="muted" style="font-size:12px;margin:-2px 0 10px">The first photo is the one on the card. Tag a photo with a color and it shows when the client picks that color.</p>
+        ${photos.length ? `<div class="cph-grid">${photos.map((x, i) => `<div class="cph">
+          <a href="${esc(x.url)}" target="_blank" rel="noopener"><img src="${esc(x.url)}" alt="" loading="lazy"></a>
+          ${i === 0 ? '<span class="cph-main">Card photo</span>' : `<button class="cph-star" data-main="${x.id}" title="Make it the card photo">★</button>`}
+          <button class="cph-x" data-del="${x.id}" aria-label="Delete photo">×</button>
+          <select class="cph-col" data-pc="${x.id}" aria-label="Color of this photo"><option value="">All colors</option>${colors.map((c) => `<option value="${c.id}" ${x.color_id === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}${x.color_id && !colorName(x.color_id) ? `<option value="${x.color_id}" selected>(removed color)</option>` : ''}</select>
+        </div>`).join('')}</div>` : '<div class="empty" style="padding:18px"><b>No photos yet</b>Cards without a photo show the Yalla Wear mark on the color.</div>'}
+        ${photos.length < 16 ? `<div class="label" style="margin:14px 0 8px">New photos are for</div>
+        <div class="chips" data-for>${[['', 'All colors'], ...colors.map((c) => [String(c.id), c.name])].map(([v, l]) => `<button type="button" class="chip ${forColor === v ? 'on' : ''}" data-v="${v}">${v ? `<i class="sw" style="background:${esc((colors.find((c) => String(c.id) === v) || {}).hex)}"></i>` : ''}${esc(l)}</button>`).join('')}</div>
+        <label class="btn block file-btn" style="margin-top:10px">${icon.plus}Add photos<input type="file" data-up accept="image/*" multiple hidden /></label>` : ''}
+        <div class="label" style="margin:18px 0 8px">Description (optional)</div>
+        <div class="field"><textarea class="input" data-desc rows="3" maxlength="500" placeholder="e.g. Heavy cotton, oversized fit. Pick a print and we make it for you.">${esc(p.description || '')}</textarea></div>
+        <div class="field"><textarea class="input ar" dir="rtl" data-desc-ar rows="3" maxlength="500" placeholder="مثلاً قطن ثقيل، قصة واسعة">${esc(p.description_ar || '')}</textarea></div>
+        <div class="row"><button class="btn" data-share-p>${icon.share}Share this product</button><button class="btn primary" data-save-desc>Save description</button></div>`;
+      $('[data-cat]', sh).onchange = async (e) => {
+        try { const r = await api(`/api/catalog/products/${pid}`, { method: 'PUT', body: { catalog: e.target.checked } }); S.data = r.state; toast('ok', e.target.checked ? 'Shown in the catalog' : 'Hidden from the catalog', p.name); }
+        catch (err) { toast('err', err.message); e.target.checked = !e.target.checked; }
+      };
+      $$('[data-for] button', sh).forEach((b) => (b.onclick = () => { forColor = b.dataset.v; $$('[data-for] button', sh).forEach((x) => x.classList.toggle('on', x === b)); }));
+      const up = $('[data-up]', sh);
+      if (up) up.onchange = () => busy(up.closest('label'), async () => {
+        const files = [...up.files].slice(0, 16 - photos.length);
+        let n = 0;
+        for (const f of files) {
+          try {
+            C = await api('/api/catalog/photos', { body: { product_id: pid, color_id: forColor ? +forColor : null, data: await photoData(f) } });
+            n++;
+          } catch (e) { toast('err', 'Could not add a photo', e.message); }
+        }
+        if (n) toast('ok', `${n} photo${n === 1 ? '' : 's'} added ✓`, forColor ? `For ${colors.find((c) => String(c.id) === forColor).name}` : 'For all colors');
+        if (sh.isConnected) paint();
+      });
+      $$('[data-main]', sh).forEach((b) => (b.onclick = () => busy(b, async () => { try { C = await api(`/api/catalog/photos/${b.dataset.main}/main`, { body: {} }); paint(); } catch (e) { toast('err', e.message); } })));
+      $$('[data-pc]', sh).forEach((sel) => (sel.onchange = async () => { try { C = await api(`/api/catalog/photos/${sel.dataset.pc}/color`, { body: { color_id: sel.value ? +sel.value : null } }); paint(); } catch (e) { toast('err', e.message); } }));
+      $$('[data-del]', sh).forEach((b) => (b.onclick = async () => {
+        const ok = await confirmSheet('Delete this photo?', 'It disappears from the catalog.', 'Delete', true);
+        if (!ok) return;
+        try { C = await api(`/api/catalog/photos/${b.dataset.del}/delete`, { body: {} }); if (sh.isConnected) paint(); toast('ok', 'Photo deleted'); } catch (e) { toast('err', e.message); }
+      }));
+      $('[data-share-p]', sh).onclick = () => shareShop(pid);
+      $('[data-save-desc]', sh).onclick = (e) => busy(e.currentTarget, async () => {
+        try {
+          const r = await api(`/api/catalog/products/${pid}`, { method: 'PUT', body: { description: $('[data-desc]', sh).value, description_ar: $('[data-desc-ar]', sh).value } });
+          S.data = r.state; toast('ok', 'Description saved ✓');
+        } catch (err) { toast('err', err.message); }
+      });
+    };
+    paint();
   }
 
   function shrinkImage(file, max) {
